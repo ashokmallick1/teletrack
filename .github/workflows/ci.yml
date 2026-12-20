@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  node-build-and-test:
+    name: Build & Test (Packages, API, Web, Desktop)
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build shared packages and apps
+        run: |
+          npm run build --workspace=@teletrack/shared-types
+          npm run build --workspace=@teletrack/api-client
+          npm run build --workspace=@teletrack/api
+          npm run build --workspace=@teletrack/web
+          npm run build --workspace=@teletrack/desktop
+
+      - name: Run API & Web tests (isolated temp DB)
+        run: |
+          npm test --workspace=@teletrack/api
+          npm test --workspace=@teletrack/web
+
+  android-debug:
+    name: Android Agent (Unit Tests & Debug Build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Test & assemble debug APK
+        run: ./gradlew testDebugUnitTest assembleDebug
+
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
