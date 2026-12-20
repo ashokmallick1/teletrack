@@ -6,6 +6,7 @@ node_modules/
 # Production builds & binaries
 dist/
 build/
+release/
 *.apk
 *.aab
 *.zip

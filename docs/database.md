@@ -21,5 +21,20 @@
 - `desktop_devices` enforces `UNIQUE (organization_id, machine_identifier)`.
 - `profiles.username` enforces a case-insensitive unique index where non-null.
 
-## 4. Seed Data (Dev/Demo Only)
+## 4. Migrating Existing JSON Data to PostgreSQL
+
+Use `services/api/src/db/migrate-json-to-postgres.ts` to import an existing `database.json` into PostgreSQL **after** applying migrations `001`–`004`:
+
+```bash
+# 1. Inspect counts and legacy non-UUID mappings (read-only)
+npm run migrate:postgres --workspace=@teletrack/api -- --dry-run
+
+# 2. Import into PostgreSQL (single transaction, ON CONFLICT DO NOTHING)
+DATABASE_URL="postgresql://user:pass@host:5432/teletrack_db" \
+  npm run migrate:postgres --workspace=@teletrack/api -- --input services/api/data/database.json
+```
+
+Legacy string IDs (e.g. `tmpl-quotation`, `att-rahul-today`) are deterministically mapped to RFC-shaped UUIDs via SHA-256 so all foreign keys remain consistent and repeated runs stay idempotent.
+
+## 5. Seed Data (Dev/Demo Only)
 `database/seed/seed.sql` uses PostgreSQL `pgcrypto` (`crypt(..., gen_salt('bf', 10))`) to generate real bcrypt hashes for dev/demo accounts. Do **not** execute `seed.sql` against production databases; `docker-compose.yml` mounts only the three migration files.

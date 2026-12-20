@@ -8,7 +8,8 @@
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
     "test": "vitest run",
-    "seed": "tsx src/db/seed-runner.ts"
+    "seed": "tsx src/db/seed-runner.ts",
+    "migrate:postgres": "tsx src/db/migrate-json-to-postgres.ts"
   },
   "dependencies": {
     "@teletrack/shared-types": "^1.0.0",
