@@ -3,19 +3,25 @@ import { z } from 'zod';
 import { getDatabase } from '../db';
 import { requireUserAuth, requireOrgMember, requireRole } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
+import { asyncHandler } from '../utils/security';
 
 export const teamRouter = Router();
 
 const createTeamSchema = z.object({
-  name: z.string().min(2),
-  description: z.string().optional()
+  name: z.string().min(2).max(120),
+  description: z.string().max(400).optional()
 });
 
-teamRouter.get('/', requireUserAuth, requireOrgMember, async (req: Request, res: Response): Promise<void> => {
-  const db = getDatabase();
-  const teams = await db.getTeams(req.organizationId!);
-  res.json(teams);
-});
+teamRouter.get(
+  '/',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const db = getDatabase();
+    const teams = await db.getTeams(req.organizationId!);
+    res.json(teams);
+  })
+);
 
 teamRouter.post(
   '/',
@@ -23,7 +29,7 @@ teamRouter.post(
   requireOrgMember,
   requireRole(['ORG_OWNER', 'ORG_ADMIN']),
   validateBody(createTeamSchema),
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
     const team = await db.createTeam({
       organizationId: req.organizationId!,
@@ -41,5 +47,5 @@ teamRouter.post(
     });
 
     res.status(201).json(team);
-  }
+  })
 );

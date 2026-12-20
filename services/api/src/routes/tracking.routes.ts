@@ -1,92 +1,185 @@
-import { Router, Request, Response, NextFunction } from 'express';
+import { Router, Request, Response } from 'express';
+import { z } from 'zod';
 import { getDatabase } from '../db';
-import { requireUserAuth } from '../middleware/auth';
+import {
+  requireDeviceOrUserAuth,
+  requireOrgMember,
+  requireUserAuth,
+  isElevatedRole
+} from '../middleware/auth';
+import { validateBody } from '../middleware/validation';
+import { asyncHandler } from '../utils/security';
 
 export const trackingRouter = Router();
 
-// Authentication middleware
-trackingRouter.use(requireUserAuth);
+const latSchema = z.number().finite().min(-90).max(90);
+const lngSchema = z.number().finite().min(-180).max(180);
 
-function getOrgId(req: Request): string {
-  return (
-    (req.headers['x-organization-id'] as string) ||
-    req.organizationId ||
-    (req.query.orgId as string) ||
-    '33333333-3333-3333-3333-333333333301'
-  );
-}
+const checkInOutSchema = z.object({
+  employeeId: z.guid().optional(),
+  latitude: latSchema,
+  longitude: lngSchema,
+  address: z.string().max(400).optional(),
+  batteryLevel: z.number().finite().min(0).max(100).optional(),
+  isMock: z.boolean().optional(),
+  remarks: z.string().max(1000).optional()
+});
 
-function getEmployeeId(req: Request): string {
-  return (
-    req.body?.employeeId ||
-    req.membership?.id ||
-    req.device?.employeeId ||
-    '66666666-6666-6666-6666-666666666603'
-  );
+const pingItemSchema = z.object({
+  latitude: latSchema,
+  longitude: lngSchema,
+  accuracy: z.number().finite().min(0).max(10000).optional(),
+  speed: z.number().finite().min(0).max(500).optional(),
+  heading: z.number().finite().min(0).max(360).optional(),
+  altitude: z.number().finite().min(-1000).max(20000).optional(),
+  batteryLevel: z.number().finite().min(0).max(100).optional(),
+  isCharging: z.boolean().optional(),
+  isMockLocation: z.boolean().optional(),
+  activityType: z.enum(['STILL', 'WALKING', 'IN_VEHICLE', 'UNKNOWN']).optional(),
+  timestamp: z.string().optional(),
+  address: z.string().max(400).optional()
+});
+
+const singlePingSchema = pingItemSchema.extend({
+  employeeId: z.guid().optional()
+});
+
+const batchPingsSchema = z.object({
+  employeeId: z.guid().optional(),
+  pings: z.array(pingItemSchema).min(1).max(500)
+});
+
+const createVisitSchema = z.object({
+  employeeId: z.guid().optional(),
+  clientName: z.string().min(1).max(160),
+  phoneNumber: z.string().max(40).optional(),
+  companyName: z.string().max(160).optional(),
+  visitTime: z.string().optional(),
+  latitude: latSchema,
+  longitude: lngSchema,
+  address: z.string().max(400).optional(),
+  outcome: z.enum(['INTERESTED', 'FOLLOW_UP_REQUIRED', 'CLOSED_WON', 'NOT_AVAILABLE', 'NOT_INTERESTED']),
+  notes: z.string().max(2000).optional(),
+  photoUrl: z.string().max(1024).optional(),
+  durationMinutes: z.number().int().min(0).max(1440).optional()
+});
+
+/**
+ * Resolve employeeId strictly scoped to the caller's role & organization.
+ * Devices and EMPLOYEE role callers may only act on their own employeeId.
+ */
+async function resolveTargetEmployeeId(
+  req: Request,
+  requestedEmployeeId?: string
+): Promise<{ employeeId?: string; error?: string; status?: number }> {
+  const orgId = req.device?.organizationId || req.organizationId!;
+  if (req.device) {
+    if (requestedEmployeeId && requestedEmployeeId !== req.device.employeeId) {
+      return { error: 'Devices may only submit tracking data for their enrolled employee', status: 403 };
+    }
+    return { employeeId: req.device.employeeId };
+  }
+
+  const callerMembershipId = req.membership?.id;
+  if (!requestedEmployeeId) {
+    if (!callerMembershipId || callerMembershipId === 'super-admin-membership') {
+      return { error: 'employeeId is required for this request', status: 400 };
+    }
+    return { employeeId: callerMembershipId };
+  }
+
+  if (requestedEmployeeId === callerMembershipId) {
+    return { employeeId: requestedEmployeeId };
+  }
+
+  if (!isElevatedRole(req)) {
+    return { error: 'You may only access or record your own tracking data', status: 403 };
+  }
+
+  const db = getDatabase();
+  const members = await db.getOrgMembers(orgId);
+  const exists = members.some(m => m.id === requestedEmployeeId);
+  if (!exists) {
+    return { error: 'Employee not found in this organization', status: 404 };
+  }
+
+  return { employeeId: requestedEmployeeId };
 }
 
 /**
  * GET /api/v1/tracking/live
- * Real-time map view of all field agents with status, last ping, today's distance, and visits count
  */
-trackingRouter.get('/live', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
+trackingRouter.get(
+  '/live',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
-    const orgId = getOrgId(req);
-    const agents = await db.getLiveAgentLocations(orgId);
+    const orgId = req.organizationId!;
+    const allAgents = await db.getLiveAgentLocations(orgId);
     const summary = await db.getFieldTrackingSummary(orgId);
+    const agents = isElevatedRole(req)
+      ? allAgents
+      : allAgents.filter(a => a.employeeId === req.membership?.id);
+
     res.json({
       success: true,
       data: {
-        summary,
+        summary: isElevatedRole(req)
+          ? summary
+          : {
+              ...summary,
+              totalFieldAgents: agents.length,
+              activeOnDuty: agents.filter(a => a.attendanceStatus === 'CHECKED_IN').length,
+              totalDistanceTraveledKm: agents.reduce((s, a) => s + a.todayDistanceKm, 0),
+              totalClientVisits: agents.reduce((s, a) => s + a.todayVisitsCount, 0),
+              agents
+            },
         agents
       }
     });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
  * GET /api/v1/tracking/summary
- * Aggregate field metrics (agents, on duty, total distance, client visits)
  */
-trackingRouter.get('/summary', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
+trackingRouter.get(
+  '/summary',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
-    const orgId = getOrgId(req);
-    const summary = await db.getFieldTrackingSummary(orgId);
+    const summary = await db.getFieldTrackingSummary(req.organizationId!);
     res.json({ success: true, data: summary });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
- * POST /api/v1/tracking/attendance/check-in
- * Mobile punch-in with geolocation, battery, and mock GPS detection
+ * POST /api/v1/tracking/attendance/check-in (supports device API key OR user JWT)
  */
-trackingRouter.post('/attendance/check-in', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = getEmployeeId(req);
-    const { latitude, longitude, address, batteryLevel, isMock, remarks } = req.body;
-
-    if (latitude === undefined || longitude === undefined) {
-      res.status(400).json({ error: 'Latitude and Longitude are required for attendance check-in.' });
+trackingRouter.post(
+  '/attendance/check-in',
+  requireDeviceOrUserAuth,
+  validateBody(checkInOutSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.body.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
       return;
     }
 
+    const db = getDatabase();
+    const orgId = req.device?.organizationId || req.organizationId!;
     const record = await db.recordAttendanceCheckIn({
       organizationId: orgId,
-      employeeId,
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      address,
-      batteryLevel: batteryLevel ? Number(batteryLevel) : undefined,
-      isMock: Boolean(isMock),
-      remarks
+      employeeId: resolved.employeeId,
+      latitude: req.body.latitude,
+      longitude: req.body.longitude,
+      address: req.body.address,
+      batteryLevel: req.body.batteryLevel,
+      isMock: Boolean(req.body.isMock),
+      remarks: req.body.remarks
     });
 
     res.status(201).json({
@@ -94,36 +187,34 @@ trackingRouter.post('/attendance/check-in', async (req: Request, res: Response, 
       message: 'Check-in successful. Field tracking activated.',
       data: record
     });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
- * POST /api/v1/tracking/attendance/check-out
- * Mobile punch-out with shift calculation, distance, and remarks
+ * POST /api/v1/tracking/attendance/check-out (supports device API key OR user JWT)
  */
-trackingRouter.post('/attendance/check-out', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = getEmployeeId(req);
-    const { latitude, longitude, address, batteryLevel, isMock, remarks } = req.body;
-
-    if (latitude === undefined || longitude === undefined) {
-      res.status(400).json({ error: 'Latitude and Longitude are required for attendance check-out.' });
+trackingRouter.post(
+  '/attendance/check-out',
+  requireDeviceOrUserAuth,
+  validateBody(checkInOutSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.body.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
       return;
     }
 
+    const db = getDatabase();
+    const orgId = req.device?.organizationId || req.organizationId!;
     const record = await db.recordAttendanceCheckOut({
       organizationId: orgId,
-      employeeId,
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      address,
-      batteryLevel: batteryLevel ? Number(batteryLevel) : undefined,
-      isMock: Boolean(isMock),
-      remarks
+      employeeId: resolved.employeeId,
+      latitude: req.body.latitude,
+      longitude: req.body.longitude,
+      address: req.body.address,
+      batteryLevel: req.body.batteryLevel,
+      isMock: Boolean(req.body.isMock),
+      remarks: req.body.remarks
     });
 
     res.json({
@@ -131,160 +222,145 @@ trackingRouter.post('/attendance/check-out', async (req: Request, res: Response,
       message: 'Check-out successful. Shift duration and conveyance distance computed.',
       data: record
     });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
  * GET /api/v1/tracking/attendance/history
- * List attendance punch-ins/punch-outs
  */
-trackingRouter.get('/attendance/history', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
+trackingRouter.get(
+  '/attendance/history',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = req.query.employeeId as string | undefined;
-    const startDate = req.query.startDate as string | undefined;
-    const endDate = req.query.endDate as string | undefined;
+    const requestedEmployeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : undefined;
+    const employeeId = isElevatedRole(req) ? requestedEmployeeId : req.membership?.id;
 
-    const records = await db.getAttendanceHistory(orgId, { employeeId, startDate, endDate });
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+
+    const records = await db.getAttendanceHistory(req.organizationId!, { employeeId, startDate, endDate });
     res.json({ success: true, data: records });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
- * POST /api/v1/tracking/location/ping
- * Ingest a single location breadcrumb ping
+ * POST /api/v1/tracking/location/ping (supports device API key OR user JWT)
  */
-trackingRouter.post('/location/ping', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = getEmployeeId(req);
-    const { latitude, longitude, accuracy, speed, heading, altitude, batteryLevel, isCharging, isMockLocation, activityType, timestamp, address } = req.body;
-
-    if (latitude === undefined || longitude === undefined) {
-      res.status(400).json({ error: 'latitude and longitude are required' });
+trackingRouter.post(
+  '/location/ping',
+  requireDeviceOrUserAuth,
+  validateBody(singlePingSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.body.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
       return;
     }
 
-    const result = await db.recordLocationPings(orgId, employeeId, [{
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      accuracy: accuracy !== undefined ? Number(accuracy) : undefined,
-      speed: speed !== undefined ? Number(speed) : undefined,
-      heading: heading !== undefined ? Number(heading) : undefined,
-      altitude: altitude !== undefined ? Number(altitude) : undefined,
-      batteryLevel: batteryLevel !== undefined ? Number(batteryLevel) : undefined,
-      isCharging: Boolean(isCharging),
-      isMockLocation: Boolean(isMockLocation),
-      activityType,
-      timestamp,
-      address
-    }]);
+    const db = getDatabase();
+    const orgId = req.device?.organizationId || req.organizationId!;
+    const { employeeId: _ignored, ...pingData } = req.body;
+    const result = await db.recordLocationPings(orgId, resolved.employeeId, [pingData]);
 
     res.status(201).json({ success: true, data: result });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
- * POST /api/v1/tracking/location/pings
- * Batch upload offline-buffered location breadcrumbs from mobile app
+ * POST /api/v1/tracking/location/pings (batch upload, supports device API key OR user JWT)
  */
-trackingRouter.post('/location/pings', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = getEmployeeId(req);
-    const pings = req.body.pings;
-
-    if (!Array.isArray(pings) || pings.length === 0) {
-      res.status(400).json({ error: 'pings must be a non-empty array' });
+trackingRouter.post(
+  '/location/pings',
+  requireDeviceOrUserAuth,
+  validateBody(batchPingsSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.body.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
       return;
     }
 
-    const result = await db.recordLocationPings(orgId, employeeId, pings);
+    const db = getDatabase();
+    const orgId = req.device?.organizationId || req.organizationId!;
+    const result = await db.recordLocationPings(orgId, resolved.employeeId, req.body.pings);
+
     res.status(201).json({ success: true, data: result });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
  * GET /api/v1/tracking/route/:employeeId
- * Get historical GPS trail, stops, and meetings for map route replay
  */
-trackingRouter.get('/route/:employeeId', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = req.params.employeeId;
-    const dateStr = req.query.date as string | undefined;
-
-    const route = await db.getAgentRoute(orgId, employeeId, dateStr);
-    res.json({ success: true, data: route });
-  } catch (error) {
-    next(error);
-  }
-});
-
-/**
- * POST /api/v1/tracking/visits
- * Log a client meeting / field visit with notes and geolocation
- */
-trackingRouter.post('/visits', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
-    const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = getEmployeeId(req);
-    const { clientName, phoneNumber, companyName, visitTime, latitude, longitude, address, outcome, notes, photoUrl, durationMinutes } = req.body;
-
-    if (!clientName || latitude === undefined || longitude === undefined || !outcome) {
-      res.status(400).json({ error: 'clientName, latitude, longitude, and outcome are required.' });
+trackingRouter.get(
+  '/route/:employeeId',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.params.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
       return;
     }
 
+    const db = getDatabase();
+    const dateStr = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const route = await db.getAgentRoute(req.organizationId!, resolved.employeeId, dateStr);
+    res.json({ success: true, data: route });
+  })
+);
+
+/**
+ * POST /api/v1/tracking/visits (supports device API key OR user JWT)
+ */
+trackingRouter.post(
+  '/visits',
+  requireDeviceOrUserAuth,
+  validateBody(createVisitSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const resolved = await resolveTargetEmployeeId(req, req.body.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
+      return;
+    }
+
+    const db = getDatabase();
+    const orgId = req.device?.organizationId || req.organizationId!;
     const visit = await db.recordClientVisit({
       organizationId: orgId,
-      employeeId,
-      clientName,
-      phoneNumber,
-      companyName,
-      visitTime,
-      latitude: Number(latitude),
-      longitude: Number(longitude),
-      address,
-      outcome,
-      notes,
-      photoUrl,
-      durationMinutes: durationMinutes ? Number(durationMinutes) : undefined
+      employeeId: resolved.employeeId,
+      clientName: req.body.clientName,
+      phoneNumber: req.body.phoneNumber,
+      companyName: req.body.companyName,
+      visitTime: req.body.visitTime,
+      latitude: req.body.latitude,
+      longitude: req.body.longitude,
+      address: req.body.address,
+      outcome: req.body.outcome,
+      notes: req.body.notes,
+      photoUrl: req.body.photoUrl,
+      durationMinutes: req.body.durationMinutes
     });
 
     res.status(201).json({ success: true, message: 'Client visit logged successfully.', data: visit });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);
 
 /**
  * GET /api/v1/tracking/visits
- * List all logged client meetings / visits
  */
-trackingRouter.get('/visits', async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-  try {
+trackingRouter.get(
+  '/visits',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
-    const orgId = getOrgId(req);
-    const employeeId = req.query.employeeId as string | undefined;
-    const date = req.query.date as string | undefined;
+    const requestedEmployeeId = typeof req.query.employeeId === 'string' ? req.query.employeeId : undefined;
+    const employeeId = isElevatedRole(req) ? requestedEmployeeId : req.membership?.id;
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
 
-    const visits = await db.getClientVisits(orgId, { employeeId, date });
+    const visits = await db.getClientVisits(req.organizationId!, { employeeId, date });
     res.json({ success: true, data: visits });
-  } catch (error) {
-    next(error);
-  }
-});
+  })
+);

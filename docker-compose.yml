@@ -1,40 +1,57 @@
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.6-alpine
     container_name: teletrack-postgres
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: teletrack_user
-      POSTGRES_PASSWORD: teletrack_password_dev_only
-      POSTGRES_DB: teletrack_db
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:-teletrack_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-teletrack_db}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./database/migrations/001_initial_schema.sql:/docker-entrypoint-initdb.d/001_initial_schema.sql:ro
-      - ./database/seed/seed.sql:/docker-entrypoint-initdb.d/002_seed.sql:ro
+      - ./database/migrations/002_missing_modules.sql:/docker-entrypoint-initdb.d/002_missing_modules.sql:ro
+      - ./database/migrations/003_rls_hardening.sql:/docker-entrypoint-initdb.d/003_rls_hardening.sql:ro
+      - ./database/migrations/004_postgres_adapter_alignment.sql:/docker-entrypoint-initdb.d/004_postgres_adapter_alignment.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U teletrack_user -d teletrack_db"]
-      interval: 5s
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teletrack_user} -d ${POSTGRES_DB:-teletrack_db}"]
+      interval: 10s
       timeout: 5s
       retries: 5
 
   api:
     build:
       context: .
-      dockerfile: services/api/Dockerfile
+      dockerfile: Dockerfile.api
     container_name: teletrack-api
-    restart: always
+    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     environment:
-      NODE_ENV: production
+      NODE_ENV: ${NODE_ENV:-production}
       PORT: 4000
-      JWT_SECRET: dev_jwt_secret_change_in_production_2026
-      DATABASE_URL: postgresql://teletrack_user:teletrack_password_dev_only@postgres:5432/teletrack_db
+      JWT_SECRET: ${JWT_SECRET:?Set a strong random JWT_SECRET in .env}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-teletrack_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-teletrack_db}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3100}
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost:3100}
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}
+      EVOLUTION_API_URL: ${EVOLUTION_API_URL:-}
+      EVOLUTION_API_KEY: ${EVOLUTION_API_KEY:-}
+      EVOLUTION_WEBHOOK_SECRET: ${EVOLUTION_WEBHOOK_SECRET:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    volumes:
+      - api_data:/app/services/api/data
+      - api_uploads:/app/services/api/uploads
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:
+  api_data:
+  api_uploads:

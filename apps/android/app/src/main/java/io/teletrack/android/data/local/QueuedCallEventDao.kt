@@ -12,7 +12,9 @@ interface QueuedCallEventDao {
     suspend fun getPendingCount(): Int
     suspend fun getLatestEventTimestamp(): Long?
     suspend fun updateSyncStatus(ids: List<Long>, status: SyncStatus)
+    suspend fun recoverStuckSyncing()
     suspend fun resetAllToPending()
     suspend fun markFailedWithRetry(ids: List<Long>, error: String)
     suspend fun pruneOldSyncedEvents(olderThanTimestamp: Long)
+    suspend fun clearAll()
 }

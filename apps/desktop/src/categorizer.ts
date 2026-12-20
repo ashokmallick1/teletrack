@@ -37,9 +37,9 @@ export function categorizeActivity(processName: string, windowTitle: string): Ac
   if (browserProcs.some(p => proc.includes(p))) {
     const workKeywords = [
       'crm', 'hubspot', 'salesforce', 'zoho', 'lead', 'teletrack',
-      'callyzer', 'gmail', 'google sheets', 'google docs', 'github',
+      'gmail', 'google sheets', 'google docs', 'github',
       'gitlab', 'trello', 'asana', 'jira', 'confluence', 'notion',
-      'analytics', 'dashboard', 'portal', 'erp', 'bhashaai'
+      'analytics', 'dashboard', 'portal', 'erp'
     ];
     if (workKeywords.some(k => title.includes(k))) {
       return 'PRODUCTIVE';
@@ -62,5 +62,5 @@ export function categorizeActivity(processName: string, windowTitle: string): Ac
     return 'NEUTRAL';
   }
 
-  return 'PRODUCTIVE';
+  return 'NEUTRAL';
 }

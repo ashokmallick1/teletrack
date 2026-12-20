@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'none';">
   <title>TeleTrack Desktop</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -25,7 +26,7 @@
       <div class="login-header">
         <div class="logo-circle">T</div>
         <h2>Connect TeleTrack Agent</h2>
-        <p>Link this Windows PC to your company's unified productivity analytics</p>
+        <p>Link this workstation to your company's unified productivity analytics</p>
       </div>
 
       <form id="form-login">
@@ -43,7 +44,7 @@
 
         <div class="form-group">
           <label>Organization Code</label>
-          <input type="text" id="input-org-code" value="acme-teleservices" placeholder="e.g. acme-teleservices">
+          <input type="text" id="input-org-code" placeholder="e.g. your-company-slug">
         </div>
 
         <div class="form-group">
@@ -110,7 +111,7 @@
 
       <!-- Tray Hint & Actions -->
       <div class="footer-actions">
-        <p class="tray-hint">Running in Windows background tray.</p>
+        <p class="tray-hint">Running in system background tray.</p>
         <button id="btn-logout" class="btn-link">Disconnect Machine</button>
       </div>
     </div>

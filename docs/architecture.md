@@ -1,105 +1,46 @@
-# TeleTrack SaaS System Architecture
+# TeleTrack System Architecture
 
 ## 1. System Overview
 
-TeleTrack is an enterprise multi-tenant call analytics and telecalling management SaaS platform. It enables organizations to monitor, analyze, and optimize employee call activities conducted via normal native SIM cards on Android smartphones without altering the user dialer experience.
+TeleTrack is a multi-tenant call analytics, field-force attendance/GPS tracking, and desktop productivity platform consisting of four components sharing canonical TypeScript contracts (`packages/shared-types` and `packages/api-client`).
 
-```
-       +------------------------------------+
-       |   Corporate Web App (React/Vite)   |
-       |  Admin, Management, Analytics, CRM |
-       +-----------------+------------------+
-                         | HTTPS (User JWT)
-                         v
-       +------------------------------------+
-       |       Node.js REST API (v1)        |
-       |     Express + Zod + Multi-Tenant   |
-       +-----------------+------------------+
-                         |
-       +-----------------+------------------+
-       |                                    |
-       v                                    v
-+--------------+                   +------------------+
-|  PostgreSQL  |                   |  Android Agent   |
-|  RLS + Schema|                   |  Room + Worker   |
-+--------------+                   +------------------+
-                                            ^
-                                            | Native ContentProvider
-                                   +------------------+
-                                   | Android CallLog  |
-                                   | Native SIM Dialer|
-                                   +------------------+
+```mermaid
+flowchart LR
+    Web["Web Portal (React/Vite)"] -->|"HTTPS + Bearer JWT"| Api["REST API (/api/v1)"]
+    Android["Android Agent (Kotlin/SQLite/WorkManager)"] -->|"HTTPS + x-device-api-key"| Api
+    Desktop["Desktop Agent (Electron: Win/Mac/Linux)"] -->|"HTTPS + x-desktop-api-key"| Api
+    Api --> Store["MemoryDatabase (atomic JSON) / Ready SQL Migrations"]
+    Api -->|"Optional"| OpenAI["OpenAI Whisper + GPT-4o-mini"]
+    Api -->|"Optional"| Evo["Evolution API (WhatsApp)"]
+    Api -->|"HMAC-SHA256 + SSRF Check"| Hooks["Tenant CRM Webhooks"]
 ```
 
----
+## 2. Subsystems
 
-## 2. Core Subsystems
+### 2.1 Web Portal (`apps/web`)
+- React 18, TypeScript, Vite, Tailwind CSS, Recharts, Leaflet, `qrcode`.
+- Route-level code splitting via `React.lazy` + `Suspense`, wrapped in `ErrorBoundary`.
+- Role-aware UI for `SUPER_ADMIN`, `ORG_OWNER`, `ORG_ADMIN`, `MANAGER`, and `EMPLOYEE`.
+- Leaflet popups escape all user-supplied text; CSV exports use Blob downloads with spreadsheet formula neutralization.
 
-### 2.1 Web Application (`apps/web`)
-- **Technology Stack**: React 18, TypeScript, Vite, Tailwind CSS, Recharts, Lucide React.
-- **Role-Based Routing**: Strict access control for `ORG_OWNER`, `ORG_ADMIN`, `MANAGER`, `EMPLOYEE`, and `SUPER_ADMIN`.
-- **Dashboards**: Real-time KPI cards, daily volume trend charts, call outcome distribution, employee leaderboards, and device sync health monitors.
-- **Call History**: Searchable, paginated telematics table supporting dynamic phone number masking (`+9198****1223`) for data privacy.
-- **Lead CRM**: Lead status tracking, CSV import, interaction note threads, and automatic linkage to verified call events.
+### 2.2 Android Agent (`apps/android`)
+- Kotlin, Jetpack Compose, Material 3, direct `SQLiteOpenHelper` (`AppDatabase` v2), `WorkManager`, Retrofit/OkHttp.
+- Call sources: `AuthorizedCallLogDataSource` (`CallLog.Calls` when `READ_CALL_LOG` is granted) and `ManualCallDataSource` fallback.
+- Duty-bound field tracking: `LocationTrackingService` runs strictly between user-initiated Check-In and Check-Out using `FOREGROUND_SERVICE_TYPE_LOCATION`, queuing pings offline in SQLite (`queued_location_pings`) and flushing batches to `/api/v1/tracking/location/pings`.
+- Release builds enforce HTTPS via `network_security_config.xml`, disable HTTP body logging, and store credentials in `EncryptedSharedPreferences`.
 
-### 2.2 Native Android Application (`apps/android`)
-- **Technology Stack**: Kotlin, Jetpack Compose, Material 3, Room, WorkManager, Retrofit, Coroutines.
-- **Normal SIM Call Operation**: Telecallers continue making calls through the phone's native dialer (Google Phone, Samsung Phone, Xiaomi Phone).
-- **Modular Data Source**:
-  - `AuthorizedCallLogDataSource`: Queries `CallLog.Calls` ContentProvider when authorized.
-  - `ManualCallDataSource`: Fallback UI allowing telecallers to log calls when permissions are restricted.
-- **Offline Resiliency**:
-  - `QueuedCallEventEntity` persisted in Room database.
-  - `CallSyncWorker` running under WorkManager with `CONNECTED` network constraints and exponential backoff.
-  - Server acknowledgement required before marking items as synced.
+### 2.3 Desktop Agent (`apps/desktop`)
+- Electron app supporting Windows (PowerShell Win32 API via `-EncodedCommand`), macOS (`osascript` + `ioreg`), and Linux (`xdotool`/`xprintidle` on X11; Wayland limitations surfaced).
+- Electron `sandbox: true`, single-instance lock, navigation/popup lockdown, `safeStorage` credential encryption, offline slot/clock queue persistence (`teletrack-desktop-queue.json`).
 
-### 2.3 Backend API Service (`services/api`)
-- **Technology Stack**: Node.js, Express, TypeScript, Zod, JWT, bcrypt.
-- **Versioned Endpoints**: Explicit `/api/v1/...` namespace.
-- **Device-Scoped Security**: Android devices authenticate via high-entropy `x-device-api-key` tokens. Devices are restricted exclusively to their assigned employee and tenant organization, preventing access to admin routes.
-- **Deduplication Engine**: Composite uniqueness enforced across `(organization_id, device_id, source_call_id)` to ensure repeated batch uploads do not distort metrics.
-- **Lead Matching**: Incoming/outgoing call telephone numbers automatically correlate with existing organization leads, updating interaction dates and cumulative talk time.
+### 2.4 Backend API (`services/api`)
+- Express + TypeScript + Zod + `bcryptjs` + HS256 JWT.
+- Middleware enforces `helmet`, allowlist CORS, rate limits, tenant/header conflict rejection, and role checks.
+- Device keys (`dev_...`) and desktop keys (`dsk_...`) are stored solely as SHA-256 hashes; previous sessions are revoked on re-enrollment or device revocation.
+- **Persistence Status**: Currently instantiates `MemoryDatabase` with atomic temp-file + rename JSON writes (`DATABASE_JSON_PATH` / `DATA_DIR`). PostgreSQL migrations (`001`–`003`) match the full domain schema for future PostgreSQL adapter integration.
 
-### 2.4 Database & Multi-Tenancy (`database/`)
-- **PostgreSQL & Row Level Security (RLS)**:
-  - Every tenant entity links to `organization_id`.
-  - Postgres RLS policies verify tenant membership on every operation.
-  - Indexes on `(organization_id, started_at)` and `(organization_id, employee_id, started_at)` ensure low-latency dashboard queries at scale.
-
----
-
-## 3. Data Flow & Synchronization Lifecycle
-
-```
-[Phone Native Dialer]
-         │ (Call Ends)
-         ▼
-[Android CallLog.Calls Provider]
-         │ (Poll via AuthorizedCallLogDataSource)
-         ▼
-[Room Database: queued_call_events (status: PENDING)]
-         │
-         ▼
-[WorkManager: CallSyncWorker] ──(Checks Network & Battery)
-         │
-         ▼ (HTTP POST /api/v1/call-events/batch)
-[Backend API Ingestion Router]
-         ├── 1. Verify Device API Key & Organization
-         ├── 2. Check Composite Uniqueness (Deduplication)
-         ├── 3. Correlate Phone Numbers with Leads
-         ├── 4. Record Sync Batch History
-         └── 5. Return Acknowledgement { batchId, inserted, duplicates }
-         │
-         ▼ (HTTP 200 OK)
-[Room Database: Mark status as SYNCED]
-```
-
----
-
-## 4. Failure Modes & Edge Case Handling
-
-1. **Network Disconnection**: Events accumulate safely in the local Room database (`queued_call_events`). Once network is restored, WorkManager executes batch synchronization.
-2. **Device Reboot**: WorkManager jobs persist across device reboots and resume execution automatically.
-3. **App Force-Close / Process Death**: Background synchronization is handled by the system WorkManager daemon, independent of UI Activity lifecycle.
-4. **Duplicate Events in CallLog**: Android system call logs sometimes re-issue IDs or update call durations after completion. The backend uses deterministic composite hashing to prevent duplicate rows.
-5. **Private / Restricted Numbers**: Handled without crashing; stored with special identifiers (`PRIVATE_NUMBER` or `UNKNOWN_NUMBER`) and excluded from outbound CRM matching.
+## 3. Failure Modes & Resilience
+- **Offline Queuing**: Android queues call events and GPS pings in SQLite; Desktop queues activity slots and clock events on disk until connectivity returns.
+- **Stuck Sync Recovery**: `CallRepository` recovers events stuck in `SYNCING`, caps retries, and clears local session credentials on HTTP `401`/`403`.
+- **Composite Deduplication**: Call ingestion deduplicates on `(organization_id, device_id, source_call_id)`.
+- **GPS Integrity**: Backend filters mock-location flags, low-accuracy points (>150 m), and implausible jumps (>180 km/h) from traveled distance and reports GPS integrity counts to the UI.

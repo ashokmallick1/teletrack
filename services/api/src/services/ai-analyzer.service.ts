@@ -22,7 +22,18 @@ export class AiAnalyzerService {
     const customerPhone = call.displayPhoneNumber || call.rawPhoneNumber || '+91-9876543210';
     const leadName = call.leadName || 'Customer';
 
-    // 1. Generate Contextual Diarized Transcript
+    // If OPENAI_API_KEY and a real audio file are available, perform real STT + LLM analysis
+    const openAiKey = process.env.OPENAI_API_KEY;
+    if (openAiKey && audioFilePath && fs.existsSync(audioFilePath)) {
+      try {
+        const real = await this.analyzeWithOpenAi(openAiKey, audioFilePath, call);
+        if (real) return real;
+      } catch (err) {
+        console.warn('[AiAnalyzerService] Live AI provider failed, falling back to clearly marked summary:', err);
+      }
+    }
+
+    // 1. Generate clearly labeled fallback summary when STT/LLM is not configured
     const transcript = this.generateTranscript(call, duration, callerName, leadName, customerPhone);
 
     // 2. Compute Sentiment & Score
@@ -42,7 +53,7 @@ export class AiAnalyzerService {
 
     return {
       transcript,
-      summary,
+      summary: `[Demo / Unconfigured AI Provider — set OPENAI_API_KEY for real transcription] ${summary}`,
       sentiment,
       sentimentScore,
       intent,
@@ -53,7 +64,82 @@ export class AiAnalyzerService {
       speechDiagnostics,
       extractedLeadData,
       compliancePassed: qualityScore.overall >= 70,
-      languageDetected: 'English / Hindi (Bilingual)',
+      languageDetected: 'Pending STT configuration',
+      analyzedAt: new Date().toISOString()
+    };
+  }
+
+  private async analyzeWithOpenAi(
+    apiKey: string,
+    audioFilePath: string,
+    call: CallEvent
+  ): Promise<CallAiAnalysis | null> {
+    const audioBytes = await fs.promises.readFile(audioFilePath);
+    const form = new FormData();
+    const ext = path.extname(audioFilePath) || '.wav';
+    form.append('file', new Blob([audioBytes]), `recording${ext}`);
+    form.append('model', 'whisper-1');
+
+    const sttRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+      signal: AbortSignal.timeout(60000)
+    });
+    if (!sttRes.ok) return null;
+    const sttData = (await sttRes.json()) as { text?: string };
+    const transcriptText = (sttData.text || '').trim();
+    if (!transcriptText) return null;
+
+    const llmRes = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        model: process.env.OPENAI_ANALYSIS_MODEL || 'gpt-4o-mini',
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Analyze this sales call transcript and return JSON with keys: summary (string), sentiment (INTERESTED|POSITIVE|NEUTRAL|NEGATIVE|FOLLOW_UP_NEEDED|CALLBACK_REQUESTED|NOT_INTERESTED), sentimentScore (0-100), intent (string), disposition (string), keyObjections (string[]), actionItems (string[]), compliancePassed (boolean), languageDetected (string), overallScore (0-100).'
+          },
+          { role: 'user', content: transcriptText }
+        ]
+      }),
+      signal: AbortSignal.timeout(30000)
+    });
+    if (!llmRes.ok) return null;
+    const llmData = (await llmRes.json()) as any;
+    const parsed = JSON.parse(llmData?.choices?.[0]?.message?.content || '{}');
+    const score = Math.min(100, Math.max(0, Number(parsed.overallScore) || 75));
+    const transcript: TranscriptItem[] = [
+      { speaker: 'TELECALLER', timestamp: '00:00', text: transcriptText }
+    ];
+
+    return {
+      transcript,
+      summary: String(parsed.summary || transcriptText.slice(0, 240)),
+      sentiment: (parsed.sentiment || 'NEUTRAL') as CallSentiment,
+      sentimentScore: Math.min(100, Math.max(0, Number(parsed.sentimentScore) || 50)),
+      intent: String(parsed.intent || 'Inquiry'),
+      disposition: String(parsed.disposition || 'Completed'),
+      keyObjections: Array.isArray(parsed.keyObjections) ? parsed.keyObjections.map(String) : [],
+      actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems.map(String) : [],
+      qualityScore: {
+        overall: score,
+        greeting: score,
+        productKnowledge: score,
+        objectionHandling: score,
+        closingEffectiveness: score,
+        professionalism: parsed.compliancePassed ? 95 : 50
+      },
+      speechDiagnostics: this.evaluateSpeechDiagnostics(call.durationSeconds || 0, transcript),
+      extractedLeadData: this.evaluateExtractedLeadData(call, call.durationSeconds || 0, call.leadName || 'Customer'),
+      compliancePassed: Boolean(parsed.compliancePassed ?? true),
+      languageDetected: String(parsed.languageDetected || 'Detected by Whisper'),
       analyzedAt: new Date().toISOString()
     };
   }

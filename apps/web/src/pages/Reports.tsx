@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { downloadCsvBlob } from '../utils/sanitize';
 import {
   BarChart3,
   Download,
@@ -80,9 +82,8 @@ export const Reports: React.FC = () => {
     if (datePreset === 'week') {
       const day = now.getDay();
       const diff = now.getDate() - day + (day === 0 ? -6 : 1);
-      const start = new Date(now.setDate(diff));
-      start.setHours(0, 0, 0, 0);
-      return { startDate: start.toISOString(), endDate: new Date().toISOString() };
+      const start = new Date(now.getFullYear(), now.getMonth(), diff, 0, 0, 0, 0);
+      return { startDate: start.toISOString(), endDate: now.toISOString() };
     }
     if (datePreset === 'month') {
       const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
@@ -94,6 +95,10 @@ export const Reports: React.FC = () => {
     }
     return {}; // 'all'
   }, [datePreset]);
+
+  useEffect(() => {
+    setSelectedEmployeeId('');
+  }, [activeOrg?.id]);
 
   const loadData = async () => {
     if (!activeOrg) return;
@@ -119,17 +124,9 @@ export const Reports: React.FC = () => {
     loadData();
   }, [activeOrg, datePreset, selectedEmployeeId]);
 
-  // Export handlers
+  // Export handlers (safe Blob download with CSV formula-injection neutralization)
   const exportCsv = (filename: string, headers: string[], rows: (string | number)[][]) => {
-    const csvContent = 'data:text/csv;charset=utf-8,' +
-      [headers.join(','), ...rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `${filename}_${Date.now()}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    downloadCsvBlob(`${filename}_${Date.now()}.csv`, [headers, ...rows]);
   };
 
   const handleExportCurrentTab = () => {
@@ -198,6 +195,15 @@ export const Reports: React.FC = () => {
         u.teamName || 'General'
       ]);
       exportCsv('teletrack_never_attended_calls_report', headers, rows);
+    } else if (activeTab === 'hourly') {
+      const headers = ['Hour', 'Total Calls', 'Answered', 'Missed / Rejected'];
+      const rows = analytics.hourlyDistribution.map(h => [
+        `${h.hour}:00 - ${(h.hour + 1) % 24}:00`,
+        h.answered + h.missed,
+        h.answered,
+        h.missed
+      ]);
+      exportCsv('teletrack_hourly_distribution_report', headers, rows);
     } else {
       const headers = ['Telecaller', 'Team', 'Total Calls', 'Answered', 'Missed', 'Outgoing', 'Incoming', 'Answer Rate %', 'Total Connected Duration', 'Avg Duration'];
       const rows = employees.map(e => [
@@ -840,13 +846,13 @@ export const Reports: React.FC = () => {
                         {u.teamName && <span className="text-slate-400 ml-1">({u.teamName})</span>}
                       </td>
                       <td className="px-6 py-3.5 whitespace-nowrap text-right">
-                        <a
-                          href={`/calls?search=${encodeURIComponent(u.phoneNumber)}`}
+                        <Link
+                          to={`/calls?search=${encodeURIComponent(u.phoneNumber)}`}
                           className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700"
                         >
                           <span>History</span>
                           <ArrowRight className="h-3 w-3" />
-                        </a>
+                        </Link>
                       </td>
                     </tr>
                   ))}

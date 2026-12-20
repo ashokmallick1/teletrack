@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="teletrack_secure_prefs.xml" />
+    <exclude domain="sharedpref" path="teletrack_encrypted_prefs.xml" />
+    <exclude domain="database" path="teletrack_agent.db" />
+</full-backup-content>

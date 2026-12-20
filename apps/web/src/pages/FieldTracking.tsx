@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { escapeHtml } from '../utils/sanitize';
 import {
   MapPin,
   Navigation,
@@ -75,6 +76,7 @@ export const FieldTracking: React.FC = () => {
   const markersRef = useRef<{ [key: string]: L.Marker }>({});
   const playbackMarkerRef = useRef<L.Marker | null>(null);
   const playbackPolylineRef = useRef<L.Polyline | null>(null);
+  const playbackStaticMarkersRef = useRef<L.Marker[]>([]);
 
   // Load live tracking and attendance data
   const fetchData = async () => {
@@ -137,6 +139,31 @@ export const FieldTracking: React.FC = () => {
     }
   }, [activeTab, playbackAgentId, playbackDate]);
 
+  // Clean up Leaflet instances whenever switching away from their tab or unmounting
+  useEffect(() => {
+    if (activeTab !== 'map' && mapInstanceRef.current) {
+      mapInstanceRef.current.remove();
+      mapInstanceRef.current = null;
+      markersRef.current = {};
+    }
+    if (activeTab !== 'playback' && playbackMapInstanceRef.current) {
+      playbackMapInstanceRef.current.remove();
+      playbackMapInstanceRef.current = null;
+      playbackPolylineRef.current = null;
+      playbackMarkerRef.current = null;
+      playbackStaticMarkersRef.current = [];
+    }
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      mapInstanceRef.current?.remove();
+      mapInstanceRef.current = null;
+      playbackMapInstanceRef.current?.remove();
+      playbackMapInstanceRef.current = null;
+    };
+  }, []);
+
   // Initialize or update Live Map
   useEffect(() => {
     if (activeTab !== 'map' || !mapContainerRef.current) return;
@@ -169,11 +196,16 @@ export const FieldTracking: React.FC = () => {
       const isMoving = (agent.currentSpeedKmH || 0) > 3;
 
       const markerColor = !isCheckedIn ? '#64748b' : isMoving ? '#10b981' : '#f59e0b';
+      const safeInitial = escapeHtml((agent.employeeName || '?').charAt(0).toUpperCase());
+      const safeName = escapeHtml(agent.employeeName || 'Agent');
+      const safeTeam = escapeHtml(agent.teamName || 'Field Executive');
+      const safeCode = escapeHtml(agent.employeeCode || '');
+      const safeAddress = escapeHtml(agent.lastPing.address || 'Field Location');
       const iconHtml = `
         <div style="position: relative; display: flex; align-items: center; justify-content: center;">
           ${isCheckedIn && isMoving ? '<div style="position: absolute; width: 34px; height: 34px; border-radius: 50%; background: rgba(16, 185, 129, 0.35); animation: ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>' : ''}
           <div style="width: 26px; height: 26px; border-radius: 50%; background: ${markerColor}; border: 3px solid #ffffff; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.2); display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 11px;">
-            ${agent.employeeName.charAt(0)}
+            ${safeInitial}
           </div>
         </div>
       `;
@@ -188,18 +220,18 @@ export const FieldTracking: React.FC = () => {
       const marker = L.marker([latitude, longitude], { icon: customIcon }).addTo(map);
       marker.bindPopup(`
         <div style="font-family: inherit; font-size: 13px; line-height: 1.5; min-width: 200px;">
-          <div style="font-weight: 700; color: #0f172a; margin-bottom: 2px;">${agent.employeeName}</div>
-          <div style="font-size: 11px; color: #64748b; margin-bottom: 6px;">${agent.teamName || 'Field Executive'} &bull; ${agent.employeeCode || 'EMP-F1'}</div>
+          <div style="font-weight: 700; color: #0f172a; margin-bottom: 2px;">${safeName}</div>
+          <div style="font-size: 11px; color: #64748b; margin-bottom: 6px;">${safeTeam}${safeCode ? ` &bull; ${safeCode}` : ''}</div>
           <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
             <span style="display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 600; background: ${isCheckedIn ? '#dcfce7; color: #15803d;' : '#f1f5f9; color: #475569;'}">
               ${isCheckedIn ? 'ON DUTY' : 'CHECKED OUT'}
             </span>
-            <span style="font-size: 11px; color: #334155; font-weight: 600;">${agent.currentSpeedKmH || 0} km/h</span>
-            <span style="font-size: 11px; color: #64748b;">⚡ ${agent.batteryLevel || 85}%</span>
+            <span style="font-size: 11px; color: #334155; font-weight: 600;">${Number(agent.currentSpeedKmH || 0)} km/h</span>
+            <span style="font-size: 11px; color: #64748b;">${agent.batteryLevel !== undefined ? `Battery ${Number(agent.batteryLevel)}%` : 'Battery N/A'}</span>
           </div>
           <div style="font-size: 11px; color: #475569; margin-top: 4px; border-top: 1px solid #e2e8f0; padding-top: 4px;">
-            📍 ${agent.lastPing.address || 'Field Location'}<br/>
-            🚗 Today: <strong>${agent.todayDistanceKm} km</strong> &bull; Visits: <strong>${agent.todayVisitsCount}</strong>
+            ${safeAddress}<br/>
+            Today: <strong>${Number(agent.todayDistanceKm || 0)} km</strong> &bull; Visits: <strong>${Number(agent.todayVisitsCount || 0)}</strong>
           </div>
         </div>
       `);
@@ -232,9 +264,17 @@ export const FieldTracking: React.FC = () => {
 
     const map = playbackMapInstanceRef.current;
 
-    // Remove existing lines and markers
-    if (playbackPolylineRef.current) playbackPolylineRef.current.remove();
-    if (playbackMarkerRef.current) playbackMarkerRef.current.remove();
+    // Remove existing lines and all previously placed markers
+    if (playbackPolylineRef.current) {
+      playbackPolylineRef.current.remove();
+      playbackPolylineRef.current = null;
+    }
+    if (playbackMarkerRef.current) {
+      playbackMarkerRef.current.remove();
+      playbackMarkerRef.current = null;
+    }
+    playbackStaticMarkersRef.current.forEach(m => m.remove());
+    playbackStaticMarkersRef.current = [];
 
     if (!routeData || routeData.pings.length === 0) return;
 
@@ -255,9 +295,10 @@ export const FieldTracking: React.FC = () => {
       iconSize: [24, 24],
       iconAnchor: [12, 12]
     });
-    L.marker([startPing.latitude, startPing.longitude], { icon: startIcon })
-      .bindPopup(`<strong>Start of Shift</strong><br/>${startPing.timestamp}<br/>${startPing.address || ''}`)
+    const startMarker = L.marker([startPing.latitude, startPing.longitude], { icon: startIcon })
+      .bindPopup(`<strong>Start of Shift</strong><br/>${escapeHtml(startPing.timestamp)}<br/>${escapeHtml(startPing.address || '')}`)
       .addTo(map);
+    playbackStaticMarkersRef.current.push(startMarker);
 
     // Add Client Visit markers (Orange Star)
     routeData.visits.forEach(v => {
@@ -266,9 +307,10 @@ export const FieldTracking: React.FC = () => {
         iconSize: [26, 26],
         iconAnchor: [13, 13]
       });
-      L.marker([v.latitude, v.longitude], { icon: visitIcon })
-        .bindPopup(`<strong>Client Visit: ${v.clientName}</strong><br/>${v.companyName || ''}<br/>Outcome: <em>${v.outcome}</em><br/>Notes: ${v.notes || ''}`)
+      const visitMarker = L.marker([v.latitude, v.longitude], { icon: visitIcon })
+        .bindPopup(`<strong>Client Visit: ${escapeHtml(v.clientName)}</strong><br/>${escapeHtml(v.companyName || '')}<br/>Outcome: <em>${escapeHtml(v.outcome)}</em><br/>Notes: ${escapeHtml(v.notes || '')}`)
         .addTo(map);
+      playbackStaticMarkersRef.current.push(visitMarker);
     });
 
     // Add animated cursor vehicle
@@ -313,31 +355,46 @@ export const FieldTracking: React.FC = () => {
     return () => clearInterval(timer);
   }, [isPlaying, routeData, playbackSpeed]);
 
-  // Quick Action: Simulate Attendance Check-In
+  // Quick Action: Attendance Check-In
   const handleCheckIn = async () => {
+    const empId = selectedAgent?.employeeId;
+    if (!empId) {
+      alert('Select a field agent first.');
+      return;
+    }
+    if (!Number.isFinite(modalLat) || !Number.isFinite(modalLng)) {
+      alert('Please enter valid numeric latitude and longitude.');
+      return;
+    }
     try {
-      const empId = selectedAgent?.employeeId || '66666666-6666-6666-6666-666666666603';
       await client.checkInAttendance({
         employeeId: empId,
         latitude: modalLat,
         longitude: modalLng,
         address: modalAddress,
-        batteryLevel: 94,
         isMock: false,
         remarks: 'Field agent morning check-in'
       });
       setShowCheckInModal(false);
       fetchData();
-    } catch (e) {
-      alert('Check-in failed');
+    } catch (e: any) {
+      alert(e?.message || 'Check-in failed');
     }
   };
 
-  // Quick Action: Simulate Client Visit
+  // Quick Action: Client Visit
   const handleLogVisit = async () => {
     if (!visitClientName) return;
+    const empId = selectedAgent?.employeeId;
+    if (!empId) {
+      alert('Select a field agent first.');
+      return;
+    }
+    if (!Number.isFinite(modalLat) || !Number.isFinite(modalLng)) {
+      alert('Please enter valid numeric latitude and longitude.');
+      return;
+    }
     try {
-      const empId = selectedAgent?.employeeId || '66666666-6666-6666-6666-666666666603';
       await client.logClientVisit({
         employeeId: empId,
         clientName: visitClientName,
@@ -354,10 +411,16 @@ export const FieldTracking: React.FC = () => {
       setVisitCompany('');
       setVisitNotes('');
       fetchData();
-    } catch (e) {
-      alert('Failed to log client visit');
+    } catch (e: any) {
+      alert(e?.message || 'Failed to log client visit');
     }
   };
+
+  const mockFlaggedCount = attendanceHistory.filter(a => a.isMockDetected).length;
+  const genuinePct =
+    attendanceHistory.length > 0
+      ? Math.round(((attendanceHistory.length - mockFlaggedCount) / attendanceHistory.length) * 100)
+      : 100;
 
   const filteredAgents = agents.filter(a =>
     a.employeeName.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -458,16 +521,22 @@ export const FieldTracking: React.FC = () => {
             </div>
           </div>
           <div className="mt-3 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-emerald-600">100%</span>
+            <span className={`text-2xl font-bold ${mockFlaggedCount > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+              {genuinePct}%
+            </span>
             <span className="text-xs font-medium text-slate-500">Genuine</span>
           </div>
-          <p className="text-xs text-slate-400 mt-1">Zero fake location apps detected</p>
+          <p className="text-xs text-slate-400 mt-1">
+            {mockFlaggedCount > 0
+              ? `${mockFlaggedCount} shift(s) flagged for mock location`
+              : 'Zero fake location flags in recorded shifts'}
+          </p>
         </div>
       </div>
 
       {/* Tabs Navigation */}
-      <div className="border-b border-slate-200">
-        <nav className="flex space-x-8">
+      <div className="border-b border-slate-200 overflow-x-auto">
+        <nav className="flex space-x-8 min-w-max">
           <button
             onClick={() => setActiveTab('map')}
             className={`pb-4 px-1 border-b-2 font-medium text-sm flex items-center gap-2 ${
@@ -526,7 +595,7 @@ export const FieldTracking: React.FC = () => {
             <div className="p-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
               <span className="font-semibold text-slate-800 flex items-center gap-1.5">
                 <Compass className="h-4 w-4 text-blue-600" />
-                Bengaluru Territory &bull; Active Field Tracking
+                Active Field Tracking{activeOrg?.name ? ` • ${activeOrg.name}` : ''}
               </span>
               <div className="flex items-center gap-3">
                 <span className="flex items-center gap-1">
@@ -756,10 +825,21 @@ export const FieldTracking: React.FC = () => {
 
               <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
                 <span className="text-xs text-slate-500 uppercase tracking-wider font-semibold">GPS Integrity</span>
-                <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-emerald-600">
-                  <ShieldCheck className="h-4 w-4" /> Genuine Geolocation
-                </div>
-                <p className="text-xs text-slate-400 mt-0.5">Zero mock location anomalies</p>
+                {routeData.attendance?.isMockDetected || routeData.pings.some(p => p.isMockLocation) ? (
+                  <>
+                    <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-rose-600">
+                      <ShieldAlert className="h-4 w-4" /> Mock GPS Flagged
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">Spoofed location detected on this route</p>
+                  </>
+                ) : (
+                  <>
+                    <div className="mt-1 flex items-center gap-1.5 text-sm font-bold text-emerald-600">
+                      <ShieldCheck className="h-4 w-4" /> Genuine Geolocation
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">No mock location flags on this route</p>
+                  </>
+                )}
               </div>
             </div>
           )}
@@ -907,7 +987,7 @@ export const FieldTracking: React.FC = () => {
                       </td>
                       <td className="py-3 px-4 text-slate-600">{visit.phoneNumber || 'N/A'}</td>
                       <td className="py-3 px-4 text-slate-600 max-w-xs truncate" title={visit.address}>
-                        📍 {visit.address || `${visit.latitude.toFixed(4)}, ${visit.longitude.toFixed(4)}`}
+                        📍 {visit.address || (Number.isFinite(visit.latitude) && Number.isFinite(visit.longitude) ? `${visit.latitude.toFixed(4)}, ${visit.longitude.toFixed(4)}` : 'Unknown')}
                       </td>
                       <td className="py-3 px-4">
                         <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold ${outcomeColors[visit.outcome] || 'bg-slate-100 text-slate-700'}`}>
@@ -959,8 +1039,8 @@ export const FieldTracking: React.FC = () => {
                   <input
                     type="number"
                     step="any"
-                    value={modalLat}
-                    onChange={e => setModalLat(parseFloat(e.target.value))}
+                    value={Number.isFinite(modalLat) ? modalLat : ''}
+                    onChange={e => setModalLat(e.target.value === '' ? 0 : parseFloat(e.target.value))}
                     className="w-full text-xs p-2 rounded-lg border border-slate-300"
                   />
                 </div>
@@ -969,8 +1049,8 @@ export const FieldTracking: React.FC = () => {
                   <input
                     type="number"
                     step="any"
-                    value={modalLng}
-                    onChange={e => setModalLng(parseFloat(e.target.value))}
+                    value={Number.isFinite(modalLng) ? modalLng : ''}
+                    onChange={e => setModalLng(e.target.value === '' ? 0 : parseFloat(e.target.value))}
                     className="w-full text-xs p-2 rounded-lg border border-slate-300"
                   />
                 </div>

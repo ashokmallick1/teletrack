@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import {
   Trophy,
   Flame,
@@ -8,8 +9,7 @@ import {
   TrendingUp,
   Maximize2,
   Minimize2,
-  Volume2,
-  VolumeX,
+  ArrowLeft,
   Sparkles,
   Award,
   Crown,
@@ -26,8 +26,13 @@ export const TvLeaderboard: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<Date>(new Date());
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [tickerCalls, setTickerCalls] = useState<any[]>([]);
+
+  useEffect(() => {
+    const onFullscreenChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -119,13 +124,14 @@ export const TvLeaderboard: React.FC = () => {
               </span>
             </div>
 
-            <button
-              onClick={() => setSoundEnabled(prev => !prev)}
-              className="p-3 bg-slate-900/80 hover:bg-slate-800 border border-slate-800 rounded-2xl text-slate-300 hover:text-white transition"
-              title={soundEnabled ? 'Mute Celebration Sound' : 'Enable Celebration Sound'}
+            <Link
+              to="/"
+              className="px-3.5 py-2.5 bg-slate-900/80 hover:bg-slate-800 border border-slate-800 rounded-2xl text-slate-300 hover:text-white transition text-xs font-semibold flex items-center gap-1.5"
+              title="Back to Dashboard"
             >
-              {soundEnabled ? <Volume2 className="h-5 w-5 text-emerald-400" /> : <VolumeX className="h-5 w-5 text-slate-500" />}
-            </button>
+              <ArrowLeft className="h-4 w-4" />
+              <span className="hidden sm:inline">Dashboard</span>
+            </Link>
 
             <button
               onClick={toggleFullscreen}
@@ -144,7 +150,7 @@ export const TvLeaderboard: React.FC = () => {
             <div className="order-2 md:order-1 bg-gradient-to-t from-slate-900/90 to-slate-800/40 rounded-3xl border border-slate-700/60 p-6 text-center space-y-4 shadow-xl backdrop-blur-md transform transition hover:-translate-y-1">
               <div className="relative inline-block">
                 <div className="h-20 w-20 mx-auto rounded-full bg-slate-700/80 border-4 border-slate-400 flex items-center justify-center font-black text-2xl text-slate-200 shadow-lg">
-                  {secondPlace.employeeName.charAt(0)}
+                  {(secondPlace.employeeName || '?').charAt(0)}
                 </div>
                 <div className="absolute -bottom-2 right-2 h-8 w-8 rounded-full bg-slate-300 text-slate-900 border-2 border-slate-900 flex items-center justify-center font-black text-xs shadow">
                   2
@@ -180,7 +186,7 @@ export const TvLeaderboard: React.FC = () => {
                 </div>
                 <div className="h-28 w-28 mx-auto rounded-full bg-gradient-to-tr from-amber-500 via-amber-300 to-amber-600 p-1 shadow-2xl shadow-amber-500/30">
                   <div className="h-full w-full bg-[#0b101d] rounded-full flex items-center justify-center font-black text-4xl text-amber-300">
-                    {firstPlace.employeeName.charAt(0)}
+                    {(firstPlace.employeeName || '?').charAt(0)}
                   </div>
                 </div>
                 <div className="absolute -bottom-2 right-4 h-9 w-9 rounded-full bg-amber-400 text-slate-950 border-2 border-slate-900 flex items-center justify-center font-black text-sm shadow-xl">
@@ -218,7 +224,7 @@ export const TvLeaderboard: React.FC = () => {
             <div className="order-3 bg-gradient-to-t from-slate-900/90 to-amber-950/10 rounded-3xl border border-amber-800/40 p-6 text-center space-y-4 shadow-xl backdrop-blur-md transform transition hover:-translate-y-1">
               <div className="relative inline-block">
                 <div className="h-20 w-20 mx-auto rounded-full bg-amber-900/60 border-4 border-amber-600/80 flex items-center justify-center font-black text-2xl text-amber-200 shadow-lg">
-                  {thirdPlace.employeeName.charAt(0)}
+                  {(thirdPlace.employeeName || '?').charAt(0)}
                 </div>
                 <div className="absolute -bottom-2 right-2 h-8 w-8 rounded-full bg-amber-600 text-white border-2 border-slate-900 flex items-center justify-center font-black text-xs shadow">
                   3
@@ -294,7 +300,7 @@ export const TvLeaderboard: React.FC = () => {
                       </td>
                       <td className="py-3.5 px-4 font-bold text-white flex items-center gap-2.5">
                         <div className="h-7 w-7 rounded-full bg-indigo-600/60 flex items-center justify-center text-xs text-indigo-200 font-bold">
-                          {p.employeeName.charAt(0)}
+                          {(p.employeeName || '?').charAt(0)}
                         </div>
                         <span>{p.employeeName}</span>
                       </td>

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Building2,
   ChevronDown,
@@ -27,6 +27,32 @@ export const Navbar: React.FC = () => {
   const [isOrgDropdownOpen, setIsOrgDropdownOpen] = useState(false);
   const [isProfileDropdownOpen, setIsProfileDropdownOpen] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const orgMenuRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOrgDropdownOpen(false);
+        setIsProfileDropdownOpen(false);
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (orgMenuRef.current && !orgMenuRef.current.contains(target)) {
+        setIsOrgDropdownOpen(false);
+      }
+      if (profileMenuRef.current && !profileMenuRef.current.contains(target)) {
+        setIsProfileDropdownOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
+  }, []);
 
   // Create New Organization Modal
   const [isNewOrgModalOpen, setIsNewOrgModalOpen] = useState(false);
@@ -73,7 +99,7 @@ export const Navbar: React.FC = () => {
     <header className="h-16 bg-white border-b border-slate-200 px-6 flex items-center justify-between z-20">
       <div className="flex items-center gap-3">
         {/* Organization Switcher */}
-        <div className="relative">
+        <div className="relative" ref={orgMenuRef}>
           <button
             onClick={() => setIsOrgDropdownOpen(!isOrgDropdownOpen)}
             className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition text-slate-800 text-sm font-medium"
@@ -164,7 +190,7 @@ export const Navbar: React.FC = () => {
           </span>
         )}
 
-        <div className="relative">
+        <div className="relative" ref={profileMenuRef}>
           <button
             onClick={() => setIsProfileDropdownOpen(!isProfileDropdownOpen)}
             className="flex items-center gap-2.5 pl-2 hover:opacity-90 transition"
@@ -221,12 +247,7 @@ export const Navbar: React.FC = () => {
               type="text"
               required
               value={newOrgName}
-              onChange={e => {
-                setNewOrgName(e.target.value);
-                if (!newOrgSlug) {
-                  // Auto-suggest slug preview in placeholder
-                }
-              }}
+              onChange={e => setNewOrgName(e.target.value)}
               placeholder="e.g. Apex Real Estate Pvt Ltd"
               className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-blue-500"
             />

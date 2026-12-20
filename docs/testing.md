@@ -1,62 +1,30 @@
 # Quality Assurance & Testing Guide
 
 ## 1. Automated Test Suites
+- **Backend API (`services/api/test/`)**:
+  - `api.test.ts`: Auth, multi-tenant isolation, enrollment, call batch ingestion & deduplication, lead matching, notes, follow-ups, analytics, CSV export, and security regressions (401 on protected routes, passwordHash stripping, SSRF denial).
+  - `tracking.test.ts`: Field-tracking check-in/out, GPS ping ingestion (device & user auth), employee impersonation blocking, mock-location filtering, visits, and attendance summaries.
+  - Both suites set `process.env.DATABASE_JSON_PATH` to an isolated temporary file in `os.tmpdir()` so developer/production `services/api/data/database.json` is never modified.
+- **Web Utilities (`apps/web/test/web.test.ts`)**:
+  - Unit tests importing `escapeHtml`, `safeCsvCell`, and `generateSecureTempPassword` directly from `apps/web/src/utils/sanitize.ts`.
+- **Android Local Tests (`apps/android/app/src/test/`)**:
+  - JVM unit tests covering data sources and local SQLite persistence.
 
-The repository contains automated tests across all tiers:
-
-```
-├── services/api/test/api.test.ts (16 integration & unit tests)
-├── apps/web/test/web.test.ts (3 web unit tests)
-└── apps/android/app/src/test/ (Android local JVM tests)
-```
-
----
-
-## 2. Test Execution Commands
-
-### 2.1 Backend API Tests
+## 2. Running Tests
 ```bash
-npm run test --workspace=services/api
-```
-**Coverage**:
-- Authentication, invalid login rejection, JWT decoding.
-- Multi-tenant boundary isolation (cross-tenant access denial).
-- Device enrollment token generation & redemption.
-- Batch call event ingestion & composite deduplication.
-- Automatic correlation of incoming/outgoing calls to leads.
-- Analytics calculations (daily trends, KPI aggregates, sync health).
-- CSV export integrity.
-- Lead notes and follow-up tasks.
+npm test --workspace=@teletrack/api
+npm test --workspace=@teletrack/web
 
-### 2.2 Web Application Tests
-```bash
-npm run test --workspace=apps/web
-```
-**Coverage**:
-- Duration calculation math & formatting.
-- Phone number masking logic.
-- Telecaller answer rate calculations.
-
-### 2.3 Android Local Tests
-```bash
 cd apps/android
-./gradlew test
+./gradlew testDebugUnitTest assembleDebug
 ```
-**Coverage**:
-- `CallDataSourceTest`: Verifies capabilities and runtime permission declarations for `AuthorizedCallLogDataSource` and `ManualCallDataSource`.
-- `RoomPersistenceTest`: Validates Room entity mapping, sync status transitions, and data integrity.
 
----
+## 3. End-to-End Playwright Smoke Scripts
+`test-cloudflare-suite.cjs` and `test-coolify-deployment-playwright.cjs` accept target URLs and credentials strictly via environment variables (`TELETRACK_WEB_URL`, `TELETRACK_API_URL`, `TEST_USER_EMAIL`, `TEST_USER_PASSWORD`, optional Coolify/Evolution vars) and exit non-zero when any check fails.
 
-## 3. Real-Device Validation Checklist
-
-When deploying to real Android hardware, execute the following manual test protocol:
-
-1. **Permission Grant**:
-   Install APK > Launch app > Tap "Grant Permission" > Verify system dialog appears > Tap "Allow" > Verify status changes to "Automated Call Telemetry Active".
-2. **Make Outgoing Call**:
-   Open normal native phone dialer > Call a test number > Speak for 15 seconds > Hang up > Open TeleTrack Agent > Tap "Sync Now" > Confirm call appears in "Recent Activity Stream".
-3. **Verify Dashboard**:
-   Open Web Dashboard > Verify event appears in Call History and Dashboard KPIs increment.
-4. **Offline Resilience**:
-   Enable Airplane mode > Make a test call > Open TeleTrack Agent > Confirm call is queued with status `PENDING` > Turn off Airplane mode > Confirm background upload succeeds and transitions to `SYNCED`.
+## 4. CI Enforcement
+`.github/workflows/ci.yml` runs on pushes and PRs to `main`:
+1. Workspace builds (`shared-types`, `api-client`, `api`, `web`, `desktop`).
+2. Isolated API & Web unit/integration tests.
+3. Android `testDebugUnitTest assembleDebug`.
+4. Gitleaks secret scanning.

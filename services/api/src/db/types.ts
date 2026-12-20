@@ -188,8 +188,22 @@ export interface IDatabase {
   createLead(data: Partial<Lead> & { organizationId: string; name: string; phoneNumber: string }): Promise<Lead>;
   updateLead(orgId: string, leadId: string, data: Partial<Lead>): Promise<Lead>;
   createLeadNote(orgId: string, leadId: string, authorId: string, note: string): Promise<LeadNote>;
-  getLeadNotes(leadId: string): Promise<LeadNote[]>;
+  getLeadNotes(leadId: string, orgId?: string): Promise<LeadNote[]>;
   getFollowUps(orgId: string, employeeId?: string): Promise<FollowUpTask[]>;
+  createFollowUp(data: {
+    organizationId: string;
+    leadId: string;
+    assignedEmployeeId: string;
+    title: string;
+    notes?: string;
+    scheduledAt: string;
+  }): Promise<FollowUpTask>;
+  updateFollowUp(
+    orgId: string,
+    taskId: string,
+    data: { title?: string; notes?: string; scheduledAt?: string; isCompleted?: boolean }
+  ): Promise<FollowUpTask | null>;
+  deleteFollowUp(orgId: string, taskId: string): Promise<boolean>;
 
   // Audit Logs
   createAuditLog(log: {
@@ -220,6 +234,7 @@ export interface IDatabase {
   }): Promise<DesktopDevice>;
   createDesktopDeviceSession(deviceId: string, apiKeyHash: string, expiresAt: Date): Promise<void>;
   findDesktopDeviceByApiKeyHash(apiKeyHash: string): Promise<DesktopDevice | null>;
+  revokeDesktopDevice(deviceId: string): Promise<boolean>;
   updateDesktopDeviceStatus(deviceId: string, status: WorkStatus, currentApp?: string, currentWindowTitle?: string): Promise<void>;
   ingestDesktopActivity(
     orgId: string,

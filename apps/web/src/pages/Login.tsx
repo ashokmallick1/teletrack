@@ -25,9 +25,12 @@ export const Login: React.FC = () => {
     }
   };
 
+  const showDemoAccounts =
+    import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEMO_ACCOUNTS === 'true';
+
   const fillDemoAccount = (demoEmail: string) => {
     setEmail(demoEmail);
-    setPassword('Password123!');
+    setPassword('');
   };
 
   return (
@@ -53,11 +56,13 @@ export const Login: React.FC = () => {
 
           <form className="space-y-5" onSubmit={handleSubmit}>
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+              <label htmlFor="login-email" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
                 Email Address
               </label>
               <input
+                id="login-email"
                 type="email"
+                autoComplete="email"
                 required
                 value={email}
                 onChange={e => setEmail(e.target.value)}
@@ -67,11 +72,13 @@ export const Login: React.FC = () => {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+              <label htmlFor="login-password" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
                 Password
               </label>
               <input
+                id="login-password"
                 type="password"
+                autoComplete="current-password"
                 required
                 value={password}
                 onChange={e => setPassword(e.target.value)}
@@ -89,42 +96,44 @@ export const Login: React.FC = () => {
             </button>
           </form>
 
-          {/* Quick Demo Fill Buttons */}
-          <div className="mt-6 pt-6 border-t border-slate-100">
-            <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2.5 text-center">
-              Quick Demo Accounts (Password: Password123!)
-            </p>
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => fillDemoAccount('owner@acme.com')}
-                className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
-              >
-                🏢 Acme Owner
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemoAccount('rahul@acme.com')}
-                className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
-              >
-                📱 Telecaller (Rahul)
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemoAccount('owner@globalconnect.com')}
-                className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
-              >
-                🌐 Org B (Isolated)
-              </button>
-              <button
-                type="button"
-                onClick={() => fillDemoAccount('superadmin@teletrack.io')}
-                className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
-              >
-                🛡️ Super Admin
-              </button>
+          {/* Quick Demo Fill Buttons (only enabled in development / explicit env flag) */}
+          {showDemoAccounts && (
+            <div className="mt-6 pt-6 border-t border-slate-100">
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2.5 text-center">
+                Dev Quick-Fill Accounts
+              </p>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => fillDemoAccount('owner@acme.com')}
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
+                >
+                  Acme Owner
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fillDemoAccount('rahul@acme.com')}
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
+                >
+                  Telecaller (Rahul)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fillDemoAccount('owner@globalconnect.com')}
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
+                >
+                  Org B (Isolated)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fillDemoAccount('superadmin@teletrack.io')}
+                  className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
+                >
+                  Super Admin
+                </button>
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="mt-6 text-center text-sm text-slate-500">
             New company?{' '}

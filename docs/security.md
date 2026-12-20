@@ -1,37 +1,26 @@
 # Security Architecture & Threat Model
 
-## 1. Threat Model & Security Principles
+## 1. Authentication & Token Separation
+- **Web Users (JWT)**: Signed with `HS256` (24-hour expiry) using `JWT_SECRET`. Production startup fails fast if `JWT_SECRET` is unset or weak; no password backdoors or hardcoded demo passwords exist.
+- **Android Devices (`x-device-api-key`)**: Single-use enrollment tokens (`ENROLL-...`) or authenticated login exchange produce high-entropy device API keys stored as SHA-256 hashes. Previous sessions are revoked on re-enrollment or device revocation.
+- **Desktop Agents (`x-desktop-api-key`)**: Separate key namespace hashed with SHA-256, revocable via `POST /api/v1/desktop/devices/:deviceId/revoke`.
+- **Signed Audio Playback**: `/api/v1/call-recordings/:callId/audio` requires either a valid 5-minute HMAC-signed `?token=` minted by `/audio-url` or device/user authentication scoped to the same tenant.
 
-The TeleTrack platform handles business telephony metadata, employee call statistics, and customer phone numbers. Security is engineered at every layer.
+## 2. Multi-Tenancy & Authorization
+- Conflicting `:organizationId` route parameters and `x-organization-id` headers are rejected.
+- All tenant routes (`campaigns`, `webhooks`, `whatsapp`, `call-recordings`, `tracking`, `leads`, `follow-ups`, `call-events`, `analytics`, `audit`) enforce auth and membership checks.
+- Employee role scoping prevents reading or impersonating other employees' records (`resolveTargetEmployeeId`, row-level filtering on calls, devices, leads, reports, and productivity).
+- Only `SUPER_ADMIN` may alter `maxDevices` or access `/api/v1/admin/*`.
+- `ORG_ADMIN` cannot escalate memberships to `ORG_OWNER` or reset passwords for users outside their organization.
+- Password hashes are stripped from all auth, membership, and employee API responses.
 
----
+## 3. Input, Outbound & Client Defenses
+- **HTTP Hardening**: `helmet`, allowlist `CORS_ORIGINS`, `trust proxy`, global and stricter auth/enrollment `express-rate-limit` limiters.
+- **SSRF Protection**: `validateExternalUrl()` blocks loopback, RFC1918, link-local/metadata, CGNAT, and private IPv6 ranges for webhook registration, webhook tests, and custom Evolution API URLs/media URLs.
+- **Webhook Integrity**: Outbound webhooks include HMAC-SHA256 `X-TeleTrack-Signature`. Inbound Evolution webhooks verify `EVOLUTION_WEBHOOK_SECRET` with `crypto.timingSafeEqual`.
+- **Injection Defenses**: CSV exports escape formula-injection prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`); Leaflet popups escape all interpolated values; WhatsApp template substitution avoids `new RegExp`.
+- **Client Hardening**: Android uses `EncryptedSharedPreferences`, HTTPS-only `network_security_config.xml`, backup exclusions, and `BuildConfig.DEBUG`-gated HTTP logging. Electron runs with `sandbox: true`, navigation guards, and `safeStorage`.
 
-## 2. Token Separation: User JWT vs. Device API Keys
-
-### 2.1 Web User JWT Tokens
-- Issued upon successful email/password authentication or SSO.
-- Scoped to the user's identity and organizational memberships.
-- Used exclusively for web management portals, reporting, and settings.
-
-### 2.2 Device-Scoped API Keys
-- Handset applications never hold user passwords or master organization keys.
-- During enrollment, an administrator generates a short-lived, single-use enrollment token (`ENROLL-XXXXXX`).
-- The Android agent redeems this token to receive a 64-character high-entropy device API key (`dev_...`).
-- The backend stores only the SHA-256 hash of this key.
-- **Strict Scope Constraint**: A device API key is constrained solely to `POST /api/v1/call-events/batch` for its own device ID and assigned employee ID. It cannot read other employees' calls, alter organization settings, or access admin routes.
-
----
-
-## 3. Defense-in-Depth Multi-Tenancy
-
-1. **Header Validation**: `x-organization-id` header is verified against server-side membership records on every request.
-2. **Server-Side Authorization Middleware**: Roles (`ORG_OWNER`, `ORG_ADMIN`, `MANAGER`, `EMPLOYEE`) are evaluated independently of client inputs.
-3. **Database RLS Policies**: PostgreSQL Row Level Security enforces that queries cannot return rows with mismatched `organization_id`.
-4. **Input Sanitization**: Request bodies are parsed and validated via strict Zod schemas, rejecting unwhitelisted fields.
-
----
-
-## 4. No Privileged Credentials in Client Bundles
-
-- The web bundle (`apps/web/dist`) contains zero backend secrets or database passwords.
-- The Android application binary (`apps/android`) contains zero embedded API keys or backend credentials.
+## 4. Operational Notes
+- Never commit `.env`, API keys, tokens, or keystores. Run Gitleaks in CI (`.github/workflows/ci.yml`).
+- Rotate any credential that was ever exposed in git history.

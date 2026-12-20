@@ -122,8 +122,15 @@ fun ManualCallLogScreen(
 
             OutlinedTextField(
                 value = durationSecondsText,
-                onValueChange = { durationSecondsText = it },
+                onValueChange = { input ->
+                    if (input.all { it.isDigit() }) {
+                        durationSecondsText = input
+                    }
+                },
                 label = { Text("Call Duration (seconds)") },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Number
+                ),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -135,9 +142,9 @@ fun ManualCallLogScreen(
                     if (phoneNumber.isBlank()) return@Button
                     isSubmitting = true
                     coroutineScope.launch {
-                        val duration = durationSecondsText.toLongOrNull() ?: 0L
+                        val duration = (durationSecondsText.toLongOrNull() ?: 0L).coerceAtLeast(0L)
                         val record = CallRecord(
-                            sourceCallId = "manual_${UUID.randomUUID().toString().take(8)}",
+                            sourceCallId = "manual_${UUID.randomUUID()}",
                             direction = direction,
                             durationSeconds = duration,
                             startedAt = System.currentTimeMillis() - (duration * 1000),

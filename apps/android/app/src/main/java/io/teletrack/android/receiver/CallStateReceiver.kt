@@ -13,10 +13,12 @@ class CallStateReceiver : BroadcastReceiver() {
         if (intent.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
             val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
             if (stateStr == TelephonyManager.EXTRA_STATE_IDLE) {
-                val tokenStorage = TokenStorage(context)
+                val appContext = context.applicationContext
+                val tokenStorage = TokenStorage(appContext)
                 if (tokenStorage.isEnrolled) {
-                    val repository = CallRepository(context)
-                    repository.triggerBackgroundSync()
+                    val repository = CallRepository(appContext)
+                    // Slight delay lets Android finish committing the new CallLog row
+                    repository.triggerBackgroundSync(delaySeconds = 3L)
                 }
             }
         }

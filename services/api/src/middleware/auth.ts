@@ -3,8 +3,9 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { getDatabase } from '../db';
 import { UserRole } from '@teletrack/shared-types';
+import { getJwtSecret } from '../utils/security';
 
-export const JWT_SECRET = process.env.JWT_SECRET || 'teletrack-super-secret-jwt-key-2026';
+export const JWT_SECRET = getJwtSecret();
 
 export interface AuthenticatedUser {
   id: string;
@@ -51,11 +52,16 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
     return;
   }
 
-  const token = authHeader.split(' ')[1];
+  const token = authHeader.slice(7).trim();
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as any;
+    const payload = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
     const db = getDatabase();
-    const profile = await db.findProfileById(payload.sub || payload.id);
+    const userId = String(payload.sub || payload.id || '');
+    if (!userId) {
+      res.status(401).json({ error: 'Unauthorized', message: 'Invalid token subject' });
+      return;
+    }
+    const profile = await db.findProfileById(userId);
     if (!profile) {
       res.status(401).json({ error: 'Unauthorized', message: 'User profile not found' });
       return;
@@ -68,26 +74,44 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
       isSuperAdmin: profile.isSuperAdmin
     };
     next();
-  } catch (err) {
+  } catch {
     res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired token' });
   }
 }
 
 export async function requireOrgMember(req: Request, res: Response, next: NextFunction): Promise<void> {
   if (!req.user) {
-    res.status(401).json({ error: 'Unauthorized' });
+    res.status(401).json({ error: 'Unauthorized', message: 'Authentication required' });
     return;
   }
 
-  const orgId = (req.headers['x-organization-id'] as string) || req.params.organizationId || req.query.organizationId as string;
+  const headerOrgId = typeof req.headers['x-organization-id'] === 'string' ? req.headers['x-organization-id'].trim() : '';
+  const paramOrgId = typeof req.params.organizationId === 'string' ? req.params.organizationId.trim() : '';
+  const queryOrgId = typeof req.query.organizationId === 'string' ? req.query.organizationId.trim() : '';
+
+  // Reject conflicting route param vs header org identifiers
+  if (paramOrgId && headerOrgId && paramOrgId !== headerOrgId) {
+    res.status(400).json({
+      error: 'Bad Request',
+      message: 'x-organization-id header does not match route organizationId parameter'
+    });
+    return;
+  }
+
+  const orgId = paramOrgId || headerOrgId || queryOrgId;
   if (!orgId) {
     res.status(400).json({ error: 'Bad Request', message: 'Missing organization identifier (x-organization-id header)' });
     return;
   }
 
   const db = getDatabase();
+  const org = await db.getOrganizationById(orgId);
+  if (!org) {
+    res.status(404).json({ error: 'Not Found', message: 'Organization not found' });
+    return;
+  }
 
-  // Super admins have universal access
+  // Super admins have universal access to existing organizations
   if (req.user.isSuperAdmin) {
     req.organizationId = orgId;
     req.membership = {
@@ -131,6 +155,16 @@ export function requireRole(allowedRoles: UserRole[]) {
   };
 }
 
+export function isElevatedRole(req: Request): boolean {
+  if (req.user?.isSuperAdmin) return true;
+  return req.membership?.role === 'ORG_OWNER' || req.membership?.role === 'ORG_ADMIN' || req.membership?.role === 'MANAGER';
+}
+
+export function isAdminRole(req: Request): boolean {
+  if (req.user?.isSuperAdmin) return true;
+  return req.membership?.role === 'ORG_OWNER' || req.membership?.role === 'ORG_ADMIN';
+}
+
 export async function requireDeviceAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   const apiKey = req.headers['x-device-api-key'] as string;
   if (!apiKey) {
@@ -154,7 +188,19 @@ export async function requireDeviceAuth(req: Request, res: Response, next: NextF
     deviceIdentifier: device.deviceIdentifier,
     deviceName: device.deviceName
   };
+  req.organizationId = device.organizationId;
   next();
+}
+
+export async function requireDeviceOrUserAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const deviceKey = req.headers['x-device-api-key'];
+  if (typeof deviceKey === 'string' && deviceKey.trim()) {
+    return requireDeviceAuth(req, res, next);
+  }
+  return requireUserAuth(req, res, (err?: any) => {
+    if (err) return next(err);
+    requireOrgMember(req, res, next);
+  });
 }
 
 export async function requireDesktopAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -179,5 +225,6 @@ export async function requireDesktopAuth(req: Request, res: Response, next: Next
     employeeId: desktop.employeeId,
     hostname: desktop.hostname
   };
+  req.organizationId = desktop.organizationId;
   next();
 }

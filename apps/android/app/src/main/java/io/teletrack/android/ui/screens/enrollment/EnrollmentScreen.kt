@@ -48,8 +48,8 @@ fun EnrollmentScreen(
     var loginOrgCode by remember { mutableStateOf("") }
 
     // Register states
-    var registerMode by remember { mutableStateOf("JOIN_ORG") } // "JOIN_ORG" or "CREATE_ORG"
-    var regOrgCode by remember { mutableStateOf("acme-teleservices") }
+    var registerMode by remember { mutableStateOf("CREATE_ORG") } // "JOIN_ORG" is disabled server-side without invite/token
+    var regOrgCode by remember { mutableStateOf("") }
     var regCompanyName by remember { mutableStateOf("") }
     var regFullName by remember { mutableStateOf("") }
     var regEmail by remember { mutableStateOf("") }
@@ -269,12 +269,12 @@ fun EnrollmentScreen(
                                             model = Build.MODEL,
                                             manufacturer = Build.MANUFACTURER,
                                             osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-                                            appVersion = "1.1.0",
-                                            permissionGranted = true,
-                                            simMetadata = mapOf(
-                                                "board" to Build.BOARD,
-                                                "device" to Build.DEVICE
-                                            )
+                                            appVersion = io.teletrack.android.BuildConfig.VERSION_NAME,
+                                            permissionGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+                                                context,
+                                                android.Manifest.permission.READ_CALL_LOG
+                                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED,
+                                            simMetadata = emptyMap()
                                         )
 
                                         val response = api.enrollDeviceWithCredentials(request)
@@ -327,7 +327,10 @@ fun EnrollmentScreen(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.clickable { selectedTab = 1 }
+                                modifier = Modifier.clickable {
+                                    errorMessage = null
+                                    selectedTab = 1
+                                }
                             )
                         }
                     }
@@ -411,7 +414,7 @@ fun EnrollmentScreen(
                         OutlinedTextField(
                             value = regPassword,
                             onValueChange = { regPassword = it },
-                            label = { Text("Create Password (min 6 chars)") },
+                            label = { Text("Create Password (min 8 chars)") },
                             singleLine = true,
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -420,8 +423,8 @@ fun EnrollmentScreen(
 
                         Button(
                             onClick = {
-                                if (regFullName.isBlank() || regEmail.isBlank() || regPassword.length < 6) {
-                                    errorMessage = "Please enter your full name, email, and a password (at least 6 characters)"
+                                if (regFullName.isBlank() || regEmail.isBlank() || regPassword.length < 8) {
+                                    errorMessage = "Please enter your full name, email, and a password (at least 8 characters)"
                                     return@Button
                                 }
                                 if (registerMode == "JOIN_ORG" && regOrgCode.isBlank()) {
@@ -452,12 +455,12 @@ fun EnrollmentScreen(
                                             model = Build.MODEL,
                                             manufacturer = Build.MANUFACTURER,
                                             osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-                                            appVersion = "1.1.0",
-                                            permissionGranted = true,
-                                            simMetadata = mapOf(
-                                                "board" to Build.BOARD,
-                                                "device" to Build.DEVICE
-                                            )
+                                            appVersion = io.teletrack.android.BuildConfig.VERSION_NAME,
+                                            permissionGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+                                                context,
+                                                android.Manifest.permission.READ_CALL_LOG
+                                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED,
+                                            simMetadata = emptyMap()
                                         )
 
                                         val response = api.registerAndEnrollDevice(request)
@@ -538,12 +541,12 @@ fun EnrollmentScreen(
                                             model = Build.MODEL,
                                             manufacturer = Build.MANUFACTURER,
                                             osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-                                            appVersion = "1.1.0",
-                                            permissionGranted = true,
-                                            simMetadata = mapOf(
-                                                "board" to Build.BOARD,
-                                                "device" to Build.DEVICE
-                                            )
+                                            appVersion = io.teletrack.android.BuildConfig.VERSION_NAME,
+                                            permissionGranted = androidx.core.content.ContextCompat.checkSelfPermission(
+                                                context,
+                                                android.Manifest.permission.READ_CALL_LOG
+                                            ) == android.content.pm.PackageManager.PERMISSION_GRANTED,
+                                            simMetadata = emptyMap()
                                         )
 
                                         val response = api.enrollDevice(request)

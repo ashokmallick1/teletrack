@@ -78,7 +78,7 @@ function updateUI(state: any) {
   }
 
   if (state.liveSample) {
-    txtLiveApp.textContent = `${state.liveSample.processName}.exe`;
+    txtLiveApp.textContent = state.liveSample.processName || 'idle';
     txtLiveTitle.textContent = state.liveSample.windowTitle || '(Background / System Window)';
 
     const cat = state.liveSample.category || 'PRODUCTIVE';

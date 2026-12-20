@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { QrCodeCanvas } from '../components/QrCodeCanvas';
 import {
   Smartphone,
   Monitor,
@@ -23,9 +24,9 @@ export const Downloads: React.FC = () => {
   const { activeOrg } = useAuth();
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
 
-  const orgSlug = activeOrg?.slug || 'teletrack-demo';
-  const webDomain = 'https://teletrack.bhashaai.in';
-  const apiDomain = 'https://teletrack-api.bhashaai.in';
+  const orgSlug = activeOrg?.slug || 'your-org-code';
+  const webDomain = typeof window !== 'undefined' ? window.location.origin : 'https://teletrack.bhashaai.in';
+  const apiDomain = `${webDomain}/api/v1`;
 
   const copyToClipboard = (text: string, key: string) => {
     navigator.clipboard.writeText(text);
@@ -39,36 +40,36 @@ export const Downloads: React.FC = () => {
       title: 'Android Mobile App',
       tagline: 'Enterprise Field & Telephony Client',
       os: 'Android 8.0 - 15 (API 26+)',
-      version: 'v1.2.0 (Build 202611)',
-      size: '11.47 MB',
+      version: 'v1.0.0 (Debug Build)',
+      size: '11.80 MB',
       icon: Smartphone,
       color: 'emerald',
       downloadUrl: '/teletrack.apk',
       absoluteUrl: `${webDomain}/teletrack.apk`,
       filename: 'teletrack.apk',
       features: [
-        'Native Call Log & SIM-Slot Auto-Detection',
-        'Geofenced Attendance Check-In / Check-Out (TrackHR)',
-        'Continuous GPS Breadcrumb Streaming & Mileage Log',
+        'Native Call Log & Manual Fallback Sync',
+        'Duty-Bound Check-In / Check-Out Location Tracking (TrackHR)',
+        'GPS Breadcrumb Streaming & Distance Calculation',
         'Client Meeting & Field Visit Geotagged Logger',
-        'Mock Location & Fake GPS Prevention Shield',
-        'Offline SQLite Buffering with Auto-Retry Sync',
-        'WhatsApp 1-Click Message Templates'
+        'Mock Location & Accuracy Integrity Filtering',
+        'Offline SQLite Queue with Encrypted Token Storage',
+        'HTTPS-Only Release Transport Security'
       ],
       instructions: [
         'Download the APK directly or scan the QR code with your Android phone.',
-        'Tap "Install" (Allow installation from this source if prompted).',
-        'Log in with your employee credentials or scan your organization QR.',
-        'Grant Phone State, Call Log & Location permissions.'
+        'Tap "Install" (allow installation from this source if prompted).',
+        'Sign in with your employee credentials or enrollment token.',
+        'Grant Phone State / Call Log and (when checking in) Location permissions.'
       ]
     },
     {
       id: 'windows',
       title: 'Windows Desktop Agent',
-      tagline: 'Silent Telecaller & Screen Productivity Tracker',
-      os: 'Windows 10 / 11 (64-bit)',
-      version: 'v1.2.0 Win64',
-      size: '11.4 KB (Runner + Engine)',
+      tagline: 'Telecaller & Screen Productivity Runner Bundle',
+      os: 'Windows 10 / 11 (64-bit) • Node.js 20+',
+      version: 'v1.0.0 Runner',
+      size: 'Runner Bundle (.zip)',
       icon: Monitor,
       color: 'blue',
       downloadUrl: '/teletrack-windows.zip',
@@ -77,66 +78,66 @@ export const Downloads: React.FC = () => {
       features: [
         'Native Win32 Foreground Window Title Monitor',
         'GetLastInputInfo Idle vs Active Time Detection',
-        'PowerDialer & Cloud CRM Sync in Background',
-        'One-Click run-teletrack.bat Silent Launcher',
-        'Zero Admin Elevation / Zero UAC Prompts Needed',
-        'Automatic Crash Recovery & Local State Persistence'
+        'Electron safeStorage Encrypted Credentials',
+        'Offline Slot & Clock Event Disk Queue',
+        'One-Click run-teletrack.bat Launcher (auto npm install)',
+        'Build native NSIS .exe via electron-builder.yml'
       ],
       instructions: [
-        'Download and extract `teletrack-windows.zip` to any folder.',
-        'Double-click `run-teletrack.bat`.',
-        'The agent will connect to your TeleTrack organization instantly and begin streaming activity.'
+        'Ensure Node.js 20 LTS or newer is installed on Windows.',
+        'Extract `teletrack-windows.zip` to a local folder.',
+        'Double-click `run-teletrack.bat` and sign in with your TeleTrack credentials.'
       ]
     },
     {
       id: 'mac',
       title: 'macOS Desktop Agent',
-      tagline: 'Apple Silicon (M1-M4) & Intel Universal',
-      os: 'macOS 12.0+ (Monterey, Sonoma, Sequoia)',
-      version: 'v1.2.0 Universal',
-      size: '11.5 KB (Runner + Engine)',
+      tagline: 'Apple Silicon & Intel Runner Bundle',
+      os: 'macOS 12.0+ • Node.js 20+',
+      version: 'v1.0.0 Runner',
+      size: 'Runner Bundle (.zip)',
       icon: Apple,
       color: 'slate',
       downloadUrl: '/teletrack-mac.zip',
       absoluteUrl: `${webDomain}/teletrack-mac.zip`,
       filename: 'teletrack-mac.zip',
       features: [
-        'Native AppleScript frontmostApplication Tracking',
-        'CoreGraphics IOHIDSystem Hardware Idle Monitoring',
-        'Optimized for Apple Silicon ARM64 & Intel x86_64',
-        'run-teletrack.sh Self-Contained Bash Script',
-        'Encrypted JWT Keychain Credential Caching',
-        'Ultra-low CPU & Battery Footprint (< 0.2%)'
+        'Native AppleScript frontmost Application Tracking',
+        'ioreg HIDIdleTime Hardware Idle Monitoring',
+        'Apple Silicon ARM64 & Intel x86_64 Compatible',
+        'run-teletrack.sh Launcher with Automatic Setup',
+        'Electron safeStorage Keychain Credential Protection',
+        'Build native .dmg via electron-builder.yml'
       ],
       instructions: [
-        'Download and unzip `teletrack-mac.zip`.',
-        'Open Terminal, navigate to the folder, and run: `chmod +x run-teletrack.sh && ./run-teletrack.sh`',
-        'Grant Accessibility permission when prompted in System Settings.'
+        'Ensure Node.js 20 LTS or newer is installed on macOS.',
+        'Extract `teletrack-mac.zip` and run: `chmod +x run-teletrack.sh && ./run-teletrack.sh`.',
+        'Grant Accessibility permission in System Settings → Privacy & Security → Accessibility.'
       ]
     },
     {
       id: 'linux',
-      title: 'Linux Server & Workstation',
-      tagline: 'Systemd Background Daemon & Desktop Tracker',
-      os: 'Ubuntu 20.04+, Debian 11+, RHEL, Fedora',
-      version: 'v1.2.0 (x86_64 / arm64)',
-      size: '11.7 KB',
+      title: 'Linux Workstation Agent',
+      tagline: 'X11 Desktop Tracker & Systemd User Unit',
+      os: 'Ubuntu 20.04+, Debian 11+, Fedora • Node.js 20+',
+      version: 'v1.0.0 Runner',
+      size: 'Runner Bundle (.tar.gz)',
       icon: Terminal,
       color: 'amber',
       downloadUrl: '/teletrack-linux.tar.gz',
       absoluteUrl: `${webDomain}/teletrack-linux.tar.gz`,
       filename: 'teletrack-linux.tar.gz',
       features: [
-        'X11 & Wayland Window Title Tracking (xdotool / xprop)',
+        'X11 Active Window Tracking (xdotool; Wayland limitations surfaced)',
         'xprintidle Hardware Inactivity Detection',
-        'systemd Unit file (teletrack.service) Included',
-        'Headless Server & Workstation Multi-Mode',
+        'User-space systemd Unit File (teletrack.service) Included',
+        'Offline Slot & Clock Event Queue Persistence',
         'Runs as Standard Non-Root User'
       ],
       instructions: [
-        'Download and extract: `tar -xzf teletrack-linux.tar.gz`',
-        'Run interactively: `./run-teletrack.sh`',
-        'Or install as systemd service: `sudo cp teletrack.service /etc/systemd/system/ && sudo systemctl enable --now teletrack`'
+        'Install Node.js 20+ and optional X11 tools: `sudo apt install xdotool xprintidle`.',
+        'Extract `tar -xzf teletrack-linux.tar.gz` and run `./run-teletrack.sh`.',
+        'Optional: copy `teletrack.service` to `~/.config/systemd/user/` for AppImage auto-start.'
       ]
     }
   ];
@@ -231,59 +232,21 @@ export const Downloads: React.FC = () => {
                     </span>
                   </div>
 
-                  {/* Android QR Code Section */}
+                  {/* Real Scannable Android APK QR Code */}
                   {platform.id === 'android' && (
                     <div className="bg-emerald-50/60 border border-emerald-200/80 rounded-xl p-4 flex items-center gap-4">
-                      {/* SVG QR Code Illustration */}
-                      <div className="bg-white p-2 rounded-lg shadow-sm border border-emerald-100 shrink-0">
-                        <svg className="w-20 h-20" viewBox="0 0 100 100">
-                          {/* Corner Squares */}
-                          <rect x="5" y="5" width="26" height="26" rx="4" fill="#0f172a" />
-                          <rect x="9" y="9" width="18" height="18" rx="2" fill="#ffffff" />
-                          <rect x="13" y="13" width="10" height="10" fill="#10b981" />
-
-                          <rect x="69" y="5" width="26" height="26" rx="4" fill="#0f172a" />
-                          <rect x="73" y="9" width="18" height="18" rx="2" fill="#ffffff" />
-                          <rect x="77" y="13" width="10" height="10" fill="#10b981" />
-
-                          <rect x="5" y="69" width="26" height="26" rx="4" fill="#0f172a" />
-                          <rect x="9" y="73" width="18" height="18" rx="2" fill="#ffffff" />
-                          <rect x="13" y="77" width="10" height="10" fill="#10b981" />
-
-                          {/* Data Patterns */}
-                          <rect x="36" y="8" width="8" height="8" fill="#0f172a" />
-                          <rect x="48" y="8" width="8" height="8" fill="#10b981" />
-                          <rect x="36" y="20" width="12" height="6" fill="#0f172a" />
-                          <rect x="52" y="20" width="8" height="6" fill="#0f172a" />
-
-                          <rect x="8" y="36" width="8" height="8" fill="#0f172a" />
-                          <rect x="20" y="36" width="8" height="8" fill="#10b981" />
-                          <rect x="8" y="48" width="6" height="12" fill="#0f172a" />
-                          <rect x="20" y="48" width="10" height="10" fill="#0f172a" />
-
-                          <rect x="36" y="36" width="14" height="14" rx="2" fill="#2563eb" />
-                          <rect x="54" y="36" width="10" height="8" fill="#0f172a" />
-                          <rect x="68" y="36" width="8" height="14" fill="#0f172a" />
-                          <rect x="80" y="36" width="12" height="8" fill="#10b981" />
-
-                          <rect x="36" y="54" width="8" height="10" fill="#0f172a" />
-                          <rect x="48" y="54" width="16" height="6" fill="#0f172a" />
-                          <rect x="68" y="54" width="10" height="10" fill="#10b981" />
-                          <rect x="82" y="48" width="10" height="16" fill="#0f172a" />
-
-                          <rect x="36" y="68" width="12" height="10" fill="#10b981" />
-                          <rect x="52" y="68" width="16" height="8" fill="#0f172a" />
-                          <rect x="72" y="68" width="10" height="12" fill="#0f172a" />
-                          <rect x="36" y="82" width="14" height="10" fill="#0f172a" />
-                          <rect x="54" y="80" width="8" height="12" fill="#2563eb" />
-                          <rect x="66" y="84" width="16" height="8" fill="#10b981" />
-                        </svg>
+                      <div className="bg-white p-1.5 rounded-lg shadow-sm border border-emerald-100 shrink-0">
+                        <QrCodeCanvas
+                          value={`${webDomain}/teletrack.apk`}
+                          size={96}
+                          alt="Scan to download TeleTrack Android APK"
+                        />
                       </div>
 
                       <div className="space-y-1">
                         <span className="text-xs font-bold text-emerald-950 block">Instant Phone Camera Install</span>
                         <p className="text-[11px] text-emerald-800 leading-relaxed">
-                          Scan with any phone camera to install directly onto employee Android devices without USB cables.
+                          Scan with any phone camera to download <span className="font-mono">{webDomain}/teletrack.apk</span> directly.
                         </p>
                       </div>
                     </div>

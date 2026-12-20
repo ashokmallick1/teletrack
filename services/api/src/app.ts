@@ -1,6 +1,10 @@
 import express, { Express } from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import morgan from 'morgan';
+import fs from 'fs';
+import path from 'path';
 import { authRouter } from './routes/auth.routes';
 import { orgRouter } from './routes/org.routes';
 import { employeeRouter } from './routes/employee.routes';
@@ -21,15 +25,72 @@ import { webhookRouter } from './routes/webhook.routes';
 import { trackingRouter } from './routes/tracking.routes';
 import { errorHandler } from './middleware/error';
 
-import fs from 'fs';
-import path from 'path';
-
 export function createApp(): Express {
   const app = express();
+  app.set('trust proxy', 1);
 
-  app.use(cors());
+  // Security headers
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' }
+    })
+  );
+
+  // Allowlist-based CORS (env CORS_ORIGINS comma-separated, open localhost in non-prod)
+  const configuredOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim())
+    .filter(Boolean);
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, true); // curl / native mobile / server-to-server
+        if (configuredOrigins.length > 0) {
+          return callback(null, configuredOrigins.includes(origin));
+        }
+        if (process.env.NODE_ENV !== 'production') {
+          return callback(null, true);
+        }
+        try {
+          const parsed = new URL(origin);
+          if (parsed.hostname.endsWith('.bhashaai.in') || parsed.hostname === 'bhashaai.in') {
+            return callback(null, true);
+          }
+        } catch {
+          return callback(null, false);
+        }
+        return callback(null, false);
+      },
+      credentials: true
+    })
+  );
+
+  // Rate limiting (disabled only in unit tests)
+  if (process.env.NODE_ENV !== 'test') {
+    const generalLimiter = rateLimit({
+      windowMs: 60 * 1000,
+      max: 300,
+      standardHeaders: true,
+      legacyHeaders: false
+    });
+    const authLimiter = rateLimit({
+      windowMs: 15 * 60 * 1000,
+      max: 40,
+      standardHeaders: true,
+      legacyHeaders: false,
+      message: { error: 'Too Many Requests', message: 'Too many authentication attempts. Please retry later.' }
+    });
+    app.use('/api/', generalLimiter);
+    app.use('/api/v1/auth/', authLimiter);
+    app.use('/api/v1/devices/enroll', authLimiter);
+    app.use('/api/v1/devices/enroll-login', authLimiter);
+    app.use('/api/v1/devices/enroll-register', authLimiter);
+    app.use('/api/v1/desktop/enroll', authLimiter);
+  }
+
   app.use(express.json({ limit: '10mb' }));
-  app.use(express.text({ type: 'text/csv' }));
+  app.use(express.text({ type: 'text/csv', limit: '5mb' }));
 
   if (process.env.NODE_ENV !== 'test') {
     app.use(morgan('combined'));
@@ -37,14 +98,15 @@ export function createApp(): Express {
 
   // Direct binary downloads helper
   const publicDir = path.resolve(__dirname, '../../../apps/web/public');
-  const serveBinary = (filename: string, mimeType: string) => (_req: any, res: any) => {
-    const filePath = path.join(publicDir, filename);
+  const serveBinary = (filename: string, mimeType: string) => (_req: express.Request, res: express.Response) => {
+    const safeName = path.basename(filename);
+    const filePath = path.join(publicDir, safeName);
     if (fs.existsSync(filePath)) {
       res.setHeader('Content-Type', mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       res.sendFile(filePath);
     } else {
-      res.status(404).send(`${filename} not found`);
+      res.status(404).json({ error: 'Not Found', message: `${safeName} not found` });
     }
   };
 
@@ -63,7 +125,7 @@ export function createApp(): Express {
   });
 
   // Health checks
-  const healthHandler = (_req: any, res: any) => {
+  const healthHandler = (_req: express.Request, res: express.Response) => {
     res.json({
       status: 'healthy',
       service: 'teletrack-api',

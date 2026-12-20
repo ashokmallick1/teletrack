@@ -15,38 +15,49 @@ import io.teletrack.android.data.remote.ServerHealthResponse
 import io.teletrack.android.data.source.AuthorizedCallLogDataSource
 import io.teletrack.android.data.source.CallDataSource
 import io.teletrack.android.security.TokenStorage
+import io.teletrack.android.tracking.LocationTrackingService
 import io.teletrack.android.worker.CallSyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.TimeUnit
 
+data class SyncOutcome(
+    val success: Boolean,
+    val retryable: Boolean,
+    val message: String,
+    val inserted: Int = 0,
+    val duplicates: Int = 0
+)
+
 class CallRepository(
-    private val context: Context,
-    private val database: AppDatabase = AppDatabase.getInstance(context),
+    context: Context,
+    private val database: AppDatabase = AppDatabase.getInstance(context.applicationContext),
     val callLogDataSource: CallDataSource = AuthorizedCallLogDataSource()
 ) {
 
+    private val appContext = context.applicationContext
     private val dao = database.queuedCallEventDao()
-    private val tokenStorage = TokenStorage(context)
+    private val tokenStorage = TokenStorage(appContext)
 
     fun observePendingCount(): Flow<Int> = dao.observePendingCount()
 
     fun observeRecentEvents(limit: Int = 20): Flow<List<QueuedCallEventEntity>> =
         dao.observeRecentEvents(limit)
 
-    suspend fun pollCallLogAndQueue(forceAll: Boolean = false): Int = withContext(Dispatchers.IO) {
-        if (!callLogDataSource.isAvailable(context)) {
+    suspend fun pollCallLogAndQueue(forceAll: Boolean = false, triggerWorker: Boolean = true): Int = withContext(Dispatchers.IO) {
+        if (!callLogDataSource.isAvailable(appContext)) {
             return@withContext 0
         }
 
-        // When forceAll is requested or database is empty, start from 0L so ALL call history present on the handset is imported
         val latestTimestamp = if (forceAll) 0L else (dao.getLatestEventTimestamp() ?: 0L)
 
         val records = callLogDataSource.fetchCallEvents(
-            context = context,
+            context = appContext,
             sinceTimestamp = latestTimestamp,
             limit = 5000
         )
@@ -74,11 +85,11 @@ class CallRepository(
         val inserted = dao.insertAll(entities)
         val newCount = inserted.count { it > 0 }
 
-        if (newCount > 0) {
+        if (newCount > 0 && triggerWorker) {
             triggerBackgroundSync()
         }
 
-        return@withContext newCount
+        newCount
     }
 
     suspend fun recordManualCall(record: CallRecord): Long = withContext(Dispatchers.IO) {
@@ -98,7 +109,7 @@ class CallRepository(
         if (id > 0) {
             triggerBackgroundSync()
         }
-        return@withContext id
+        id
     }
 
     suspend fun pingServer(targetUrl: String? = null): Result<ServerHealthResponse> = withContext(Dispatchers.IO) {
@@ -125,125 +136,158 @@ class CallRepository(
             } else {
                 emptyList()
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             emptyList()
         }
     }
 
-    suspend fun syncNowDirect(forceAll: Boolean = false): String = withContext(Dispatchers.IO) {
-        val apiKey = tokenStorage.deviceApiKey
-        if (apiKey.isNullOrBlank()) {
-            return@withContext "Error: Device not enrolled"
-        }
+    suspend fun syncNowDirect(forceAll: Boolean = false): String =
+        syncNowWithResult(forceAll).message
 
-        // 1. If forceAll is requested, reset all local calls to PENDING so everything is re-verified with server
-        if (forceAll) {
-            dao.resetAllToPending()
-        }
-
-        // 2. Poll all native call logs from device
-        val newPolled = pollCallLogAndQueue(forceAll = forceAll)
-
-        val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }
-
-        var totalUploaded = 0
-        var totalDuplicates = 0
-        var lastError: String? = null
-
-        // 2. Loop until all pending events are ingested into server
-        while (true) {
-            val pending = dao.getPendingEvents(limit = 100)
-            if (pending.isEmpty()) break
-
-            val ids = pending.map { it.id }
-            dao.updateSyncStatus(ids, SyncStatus.SYNCING)
-
-            val dtos = pending.map { evt ->
-                IngestCallEventDto(
-                    sourceCallId = evt.sourceCallId,
-                    direction = evt.direction.name,
-                    durationSeconds = evt.durationSeconds,
-                    startedAt = isoFormat.format(Date(evt.startedAt)),
-                    endedAt = evt.endedAt?.let { isoFormat.format(Date(it)) },
-                    outcome = evt.outcome.name,
-                    outcomeConfidence = evt.outcomeConfidence,
-                    phoneNumber = evt.phoneNumber,
-                    simSlot = evt.simSlot,
-                    simCarrier = evt.simCarrier,
-                    phoneAccount = evt.phoneAccount,
-                    dataSource = evt.dataSource.name
-                )
+    suspend fun syncNowWithResult(forceAll: Boolean = false): SyncOutcome = withContext(Dispatchers.IO) {
+        syncMutex.withLock {
+            val apiKey = tokenStorage.deviceApiKey
+            if (apiKey.isNullOrBlank()) {
+                return@withLock SyncOutcome(false, false, "Error: Device not enrolled")
             }
 
-            val request = IngestBatchRequest(
-                clientTimestamp = isoFormat.format(Date()),
-                events = dtos
-            )
+            // Recover rows left stuck in SYNCING after process death
+            dao.recoverStuckSyncing()
 
-            try {
-                val apiService = ApiClient.getService(tokenStorage.baseUrl)
-                val response = apiService.uploadCallBatch(apiKey, request)
-                if (response.isSuccessful && response.body() != null) {
-                    val body = response.body()!!
-                    dao.updateSyncStatus(ids, SyncStatus.SYNCED)
-                    totalUploaded += body.inserted
-                    totalDuplicates += body.duplicates
-                } else {
-                    val err = "Upload failed: HTTP ${response.code()} ${response.message()}"
+            if (forceAll) {
+                dao.resetAllToPending()
+            }
+
+            // Do not re-enqueue a competing worker while already syncing
+            val newPolled = pollCallLogAndQueue(forceAll = forceAll, triggerWorker = false)
+
+            val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
+            }
+
+            var totalUploaded = 0
+            var totalDuplicates = 0
+            var totalErrors = 0
+            var lastError: String? = null
+            var retryable = true
+
+            while (true) {
+                val pending = dao.getPendingEvents(limit = 100)
+                if (pending.isEmpty()) break
+
+                val ids = pending.map { it.id }
+                dao.updateSyncStatus(ids, SyncStatus.SYNCING)
+
+                val dtos = pending.map { evt ->
+                    IngestCallEventDto(
+                        sourceCallId = evt.sourceCallId,
+                        direction = evt.direction.name,
+                        durationSeconds = evt.durationSeconds,
+                        startedAt = isoFormat.format(Date(evt.startedAt)),
+                        endedAt = evt.endedAt?.let { isoFormat.format(Date(it)) },
+                        outcome = evt.outcome.name,
+                        outcomeConfidence = evt.outcomeConfidence,
+                        phoneNumber = evt.phoneNumber,
+                        simSlot = evt.simSlot,
+                        simCarrier = evt.simCarrier,
+                        phoneAccount = evt.phoneAccount,
+                        dataSource = evt.dataSource.name
+                    )
+                }
+
+                val request = IngestBatchRequest(
+                    clientTimestamp = isoFormat.format(Date()),
+                    events = dtos
+                )
+
+                try {
+                    val apiService = ApiClient.getService(tokenStorage.baseUrl)
+                    val response = apiService.uploadCallBatch(apiKey, request)
+                    if (response.isSuccessful && response.body() != null) {
+                        val body = response.body()!!
+                        totalUploaded += body.inserted
+                        totalDuplicates += body.duplicates
+                        if (body.errors > 0) {
+                            totalErrors += body.errors
+                            val err = "Partial batch error: ${body.errors} event(s) rejected"
+                            dao.markFailedWithRetry(ids, err)
+                            lastError = err
+                            break
+                        } else {
+                            dao.updateSyncStatus(ids, SyncStatus.SYNCED)
+                        }
+                    } else {
+                        val err = "Upload failed: HTTP ${response.code()} ${response.message()}"
+                        dao.markFailedWithRetry(ids, err)
+                        lastError = err
+                        if (response.code() == 401 || response.code() == 403) {
+                            tokenStorage.clearSessionOnly()
+                            cancelScheduledSync()
+                            LocationTrackingService.stop(appContext)
+                            retryable = false
+                        }
+                        break
+                    }
+                } catch (e: Exception) {
+                    val err = "Upload error: ${e.localizedMessage ?: "Connection error"}"
                     dao.markFailedWithRetry(ids, err)
                     lastError = err
-                    if (response.code() == 401) {
-                        tokenStorage.deviceApiKey = null
-                        tokenStorage.deviceId = null
-                    }
                     break
                 }
-            } catch (e: Exception) {
-                val err = "Upload error: ${e.localizedMessage ?: "Connection error"}"
-                dao.markFailedWithRetry(ids, err)
-                lastError = err
-                break
             }
-        }
 
-        tokenStorage.lastSyncTimestamp = System.currentTimeMillis()
+            if (lastError != null) {
+                tokenStorage.lastSyncStatus = lastError
+                return@withLock SyncOutcome(false, retryable, lastError, totalUploaded, totalDuplicates)
+            }
 
-        if (lastError != null && totalUploaded == 0) {
-            tokenStorage.lastSyncStatus = lastError
-            return@withContext lastError
-        }
+            // Prune synced events older than 30 days to limit PII on device
+            val thirtyDaysAgo = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
+            dao.pruneOldSyncedEvents(thirtyDaysAgo)
 
-        val statusText = if (totalUploaded > 0 || totalDuplicates > 0) {
-            "Synced $totalUploaded new call(s) ($totalDuplicates existing)"
-        } else if (newPolled > 0) {
-            "Found $newPolled calls (queued)"
-        } else {
-            "All call records up to date"
+            tokenStorage.lastSyncTimestamp = System.currentTimeMillis()
+            val statusText = when {
+                totalUploaded > 0 || totalDuplicates > 0 ->
+                    "Synced $totalUploaded new call(s) ($totalDuplicates existing)"
+                newPolled > 0 ->
+                    "Found $newPolled calls (queued)"
+                else ->
+                    "All call records up to date"
+            }
+            tokenStorage.lastSyncStatus = statusText
+            SyncOutcome(true, false, statusText, totalUploaded, totalDuplicates)
         }
-        tokenStorage.lastSyncStatus = statusText
-        return@withContext statusText
     }
 
-    fun triggerBackgroundSync() {
+    suspend fun logoutAndWipe() = withContext(Dispatchers.IO) {
+        cancelScheduledSync()
+        tokenStorage.isTrackingOnDuty = false
+        LocationTrackingService.stop(appContext)
+        dao.clearAll()
+        tokenStorage.clearAll()
+    }
+
+    fun triggerBackgroundSync(delaySeconds: Long = 0L) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
-        val syncWork = OneTimeWorkRequestBuilder<CallSyncWorker>()
+        val builder = OneTimeWorkRequestBuilder<CallSyncWorker>()
             .setConstraints(constraints)
             .setBackoffCriteria(
                 BackoffPolicy.EXPONENTIAL,
                 WorkRequest.MIN_BACKOFF_MILLIS,
                 TimeUnit.MILLISECONDS
             )
-            .build()
 
-        WorkManager.getInstance(context).enqueueUniqueWork(
-            "TeleTrackCallSyncWork",
-            ExistingWorkPolicy.REPLACE,
-            syncWork
+        if (delaySeconds > 0L) {
+            builder.setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+        }
+
+        WorkManager.getInstance(appContext).enqueueUniqueWork(
+            UNIQUE_ONE_TIME_WORK,
+            ExistingWorkPolicy.KEEP,
+            builder.build()
         )
     }
 
@@ -257,12 +301,29 @@ class CallRepository(
             TimeUnit.MINUTES
         )
             .setConstraints(constraints)
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                WorkRequest.MIN_BACKOFF_MILLIS,
+                TimeUnit.MILLISECONDS
+            )
             .build()
 
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-            "TeleTrackPeriodicCallSync",
+        WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
+            UNIQUE_PERIODIC_WORK,
             ExistingPeriodicWorkPolicy.KEEP,
             periodicWork
         )
+    }
+
+    fun cancelScheduledSync() {
+        val wm = WorkManager.getInstance(appContext)
+        wm.cancelUniqueWork(UNIQUE_ONE_TIME_WORK)
+        wm.cancelUniqueWork(UNIQUE_PERIODIC_WORK)
+    }
+
+    companion object {
+        private val syncMutex = Mutex()
+        const val UNIQUE_ONE_TIME_WORK = "TeleTrackCallSyncWork"
+        const val UNIQUE_PERIODIC_WORK = "TeleTrackPeriodicCallSync"
     }
 }

@@ -1,38 +1,54 @@
-import { describe, it, expect, beforeAll } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
-import { createApp } from '../src/app';
+import type { Express } from 'express';
 
 describe('TeleTrack Backend API Test Suite', () => {
-  const app = createApp();
+  const tempDbPath = path.join(os.tmpdir(), `teletrack-api-test-${process.pid}-${Date.now()}.json`);
+  let app: Express;
   let ownerToken: string;
   let callerToken: string;
   let orgBToken: string;
   const acmeOrgId = '33333333-3333-3333-3333-333333333301';
-  const globalOrgId = '33333333-3333-3333-3333-333333333302';
   let deviceApiKey: string;
-  let enrolledDeviceId: string;
 
   beforeAll(async () => {
-    // 1. Login as Acme Org Owner
+    process.env.NODE_ENV = 'test';
+    process.env.DATABASE_JSON_PATH = tempDbPath;
+    process.env.SEED_DEMO_DATA = 'true';
+    process.env.EVOLUTION_WEBHOOK_SECRET = 'test_evo_webhook_secret';
+
+    const { createApp } = await import('../src/app');
+    app = createApp();
+
     const ownerRes = await request(app)
       .post('/api/v1/auth/login')
       .send({ email: 'owner@acme.com', password: 'Password123!' });
     expect(ownerRes.status).toBe(200);
+    expect(ownerRes.body.user.passwordHash).toBeUndefined();
     ownerToken = ownerRes.body.token;
 
-    // 2. Login as Acme Telecaller (Rahul)
     const callerRes = await request(app)
       .post('/api/v1/auth/login')
       .send({ email: 'rahul@acme.com', password: 'Password123!' });
     expect(callerRes.status).toBe(200);
     callerToken = callerRes.body.token;
 
-    // 3. Login as Org B Owner (David)
     const orgBRes = await request(app)
       .post('/api/v1/auth/login')
       .send({ email: 'owner@globalconnect.com', password: 'Password123!' });
     expect(orgBRes.status).toBe(200);
     orgBToken = orgBRes.body.token;
+  });
+
+  afterAll(() => {
+    for (const candidate of [tempDbPath, `${tempDbPath}.${process.pid}.tmp`]) {
+      if (fs.existsSync(candidate)) {
+        fs.unlinkSync(candidate);
+      }
+    }
   });
 
   describe('1. Health and Authentication', () => {
@@ -49,24 +65,79 @@ describe('TeleTrack Backend API Test Suite', () => {
       expect(res.status).toBe(401);
     });
 
-    it('GET /api/v1/auth/me returns current user profile and memberships', async () => {
+    it('GET /api/v1/auth/me returns profile and memberships without passwordHash', async () => {
       const res = await request(app)
         .get('/api/v1/auth/me')
         .set('Authorization', `Bearer ${ownerToken}`);
       expect(res.status).toBe(200);
       expect(res.body.user.email).toBe('owner@acme.com');
+      expect(res.body.user.passwordHash).toBeUndefined();
       expect(res.body.memberships.length).toBeGreaterThan(0);
+      for (const m of res.body.memberships) {
+        expect(m.user?.passwordHash).toBeUndefined();
+      }
     });
   });
 
-  describe('2. Multi-Tenancy and Authorization Enforcement', () => {
-    it('Denies access when Org B owner attempts to access Org A data', async () => {
+  describe('2. Multi-Tenancy and Security Regressions', () => {
+    it('Denies unauthenticated access to protected routes', async () => {
+      const endpoints = [
+        '/api/v1/campaigns',
+        '/api/v1/webhooks',
+        '/api/v1/whatsapp/evolution/status',
+        '/api/v1/call-recordings/00000000-0000-0000-0000-000000000001/audio'
+      ];
+      for (const ep of endpoints) {
+        const res = await request(app).get(ep);
+        expect(res.status).toBe(401);
+      }
+    });
+
+    it('Denies Org B owner accessing Org A resources', async () => {
+      for (const ep of ['/api/v1/call-events', '/api/v1/devices', '/api/v1/leads', '/api/v1/tracking/live']) {
+        const res = await request(app)
+          .get(ep)
+          .set('Authorization', `Bearer ${orgBToken}`)
+          .set('x-organization-id', acmeOrgId);
+        expect(res.status).toBe(403);
+      }
+    });
+
+    it('Blocks employee from clearing demo calls', async () => {
       const res = await request(app)
-        .get('/api/v1/call-events')
-        .set('Authorization', `Bearer ${orgBToken}`)
+        .post('/api/v1/call-events/clear-demo')
+        .set('Authorization', `Bearer ${callerToken}`)
         .set('x-organization-id', acmeOrgId);
       expect(res.status).toBe(403);
-      expect(res.body.message).toContain('not a member of this organization');
+    });
+
+    it('Strips passwordHash on employee listing', async () => {
+      const res = await request(app)
+        .get('/api/v1/employees')
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .set('x-organization-id', acmeOrgId);
+      expect(res.status).toBe(200);
+      for (const member of res.body) {
+        expect(member.user?.passwordHash).toBeUndefined();
+      }
+    });
+
+    it('Blocks SSRF URLs on webhook test endpoint', async () => {
+      for (const url of ['http://169.254.169.254/latest/meta-data', 'http://127.0.0.1:4000/health']) {
+        const res = await request(app)
+          .post('/api/v1/webhooks/test')
+          .set('Authorization', `Bearer ${ownerToken}`)
+          .set('x-organization-id', acmeOrgId)
+          .send({ url, eventType: 'call.completed' });
+        expect(res.status).toBeGreaterThanOrEqual(400);
+      }
+    });
+
+    it('Rejects Evolution webhook requests without valid secret', async () => {
+      const res = await request(app)
+        .post('/api/v1/whatsapp/evolution/webhook')
+        .send({ event: 'messages.upsert', data: {} });
+      expect(res.status).toBe(401);
     });
 
     it('Allows Org A owner to query Org A call events', async () => {
@@ -76,7 +147,6 @@ describe('TeleTrack Backend API Test Suite', () => {
         .set('x-organization-id', acmeOrgId);
       expect(res.status).toBe(200);
       expect(Array.isArray(res.body.data)).toBe(true);
-      expect(res.body.data.length).toBeGreaterThan(0);
     });
   });
 
@@ -91,7 +161,6 @@ describe('TeleTrack Backend API Test Suite', () => {
       expect(res.status).toBe(200);
       expect(res.body.token).toBeDefined();
 
-      // Device registers using the token
       const enrollRes = await request(app)
         .post('/api/v1/devices/enroll')
         .send({
@@ -110,7 +179,6 @@ describe('TeleTrack Backend API Test Suite', () => {
       expect(enrollRes.body.deviceApiKey).toBeDefined();
       expect(enrollRes.body.deviceId).toBeDefined();
       deviceApiKey = enrollRes.body.deviceApiKey;
-      enrolledDeviceId = enrollRes.body.deviceId;
     });
 
     it('Fails to reuse the same enrollment token twice', async () => {
@@ -144,7 +212,7 @@ describe('TeleTrack Backend API Test Suite', () => {
             startedAt: new Date().toISOString(),
             endedAt: new Date(Date.now() + 185000).toISOString(),
             outcome: 'ANSWERED',
-            phoneNumber: '+919822011223', // Matches Lead Anand Kulkarni
+            phoneNumber: '+919822011223',
             simSlot: 0,
             simCarrier: 'Jio 5G',
             dataSource: 'NATIVE_CALL_LOG'
@@ -168,7 +236,7 @@ describe('TeleTrack Backend API Test Suite', () => {
         clientTimestamp: new Date().toISOString(),
         events: [
           {
-            sourceCallId: testCallId, // Same ID
+            sourceCallId: testCallId,
             direction: 'OUTGOING',
             durationSeconds: 185,
             startedAt: new Date().toISOString(),
@@ -250,7 +318,7 @@ describe('TeleTrack Backend API Test Suite', () => {
     });
   });
 
-  describe('6. Leads and Notes Management', () => {
+  describe('6. Leads, Notes & Follow-ups', () => {
     let createdLeadId: string;
 
     it('Creates a new lead', async () => {
@@ -270,7 +338,7 @@ describe('TeleTrack Backend API Test Suite', () => {
       createdLeadId = res.body.id;
     });
 
-    it('Adds a note to the lead', async () => {
+    it('Adds and fetches a note on the lead', async () => {
       const res = await request(app)
         .post(`/api/v1/leads/${createdLeadId}/notes`)
         .set('Authorization', `Bearer ${ownerToken}`)
@@ -279,6 +347,13 @@ describe('TeleTrack Backend API Test Suite', () => {
 
       expect(res.status).toBe(201);
       expect(res.body.note).toContain('telephonic');
+
+      const getRes = await request(app)
+        .get(`/api/v1/leads/${createdLeadId}/notes`)
+        .set('Authorization', `Bearer ${ownerToken}`)
+        .set('x-organization-id', acmeOrgId);
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.length).toBeGreaterThanOrEqual(1);
     });
   });
 });

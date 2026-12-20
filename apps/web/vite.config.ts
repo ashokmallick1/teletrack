@@ -30,12 +30,18 @@ function apkMimePlugin(): Plugin {
   };
 }
 
+const envAllowedHosts = (process.env.VITE_ALLOWED_HOSTS || '')
+  .split(',')
+  .map(h => h.trim())
+  .filter(Boolean);
+const allowedHosts = envAllowedHosts.length > 0 ? envAllowedHosts : ['localhost', '127.0.0.1'];
+
 export default defineConfig({
   plugins: [react(), apkMimePlugin()],
   server: {
     host: true,
     port: 3100,
-    allowedHosts: true,
+    allowedHosts,
     proxy: {
       '/api': {
         target: 'http://localhost:4100',
@@ -46,6 +52,6 @@ export default defineConfig({
   preview: {
     host: true,
     port: 3100,
-    allowedHosts: true
+    allowedHosts
   }
 });

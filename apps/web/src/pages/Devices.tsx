@@ -14,9 +14,10 @@ import {
 import { Device, OrganizationMembership } from '@teletrack/shared-types';
 import { SyncStatusBadge } from '../components/Badge';
 import { Modal } from '../components/Modal';
+import { QrCodeCanvas } from '../components/QrCodeCanvas';
 
 export const Devices: React.FC = () => {
-  const { client, activeOrg, activeMembership } = useAuth();
+  const { client, activeOrg, activeMembership, user } = useAuth();
   const [devices, setDevices] = useState<Device[]>([]);
   const [employees, setEmployees] = useState<OrganizationMembership[]>([]);
   const [loading, setLoading] = useState(true);
@@ -31,7 +32,10 @@ export const Devices: React.FC = () => {
   // Revoke Dialog
   const [revokeDeviceId, setRevokeDeviceId] = useState<string | null>(null);
 
-  const canManage = activeMembership?.role === 'ORG_OWNER' || activeMembership?.role === 'ORG_ADMIN';
+  const canManage =
+    Boolean(user?.isSuperAdmin) ||
+    activeMembership?.role === 'ORG_OWNER' ||
+    activeMembership?.role === 'ORG_ADMIN';
 
   const loadData = async () => {
     if (!activeOrg) return;
@@ -207,7 +211,7 @@ export const Devices: React.FC = () => {
               ))}
               {devices.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={7} className="px-6 py-12 text-center text-sm text-slate-400">
+                  <td colSpan={canManage ? 7 : 6} className="px-6 py-12 text-center text-sm text-slate-400">
                     No Android handsets enrolled yet. Click "Enroll Handset" to link an employee device.
                   </td>
                 </tr>
@@ -291,7 +295,12 @@ export const Devices: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-5 text-center">
-              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
+                {enrollmentResult.qrData && (
+                  <div className="flex justify-center">
+                    <QrCodeCanvas value={enrollmentResult.qrData} size={176} alt="Android enrollment QR code" />
+                  </div>
+                )}
                 <p className="text-xs uppercase font-bold text-slate-400 mb-2">Enrollment Token</p>
                 <div className="flex items-center justify-center gap-2">
                   <span className="font-mono text-xl font-bold tracking-wider text-blue-600 bg-white px-4 py-2 rounded-xl border border-blue-200 shadow-sm">

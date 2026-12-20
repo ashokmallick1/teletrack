@@ -97,17 +97,10 @@ export const Leads: React.FC = () => {
 
   const handleOpenNotes = async (lead: Lead) => {
     setActiveLeadNotes(lead);
+    setNotesList([]);
     try {
-      const res = await fetch(`/api/v1/leads/${lead.id}/notes`, {
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('teletrack_token')}`,
-          'x-organization-id': activeOrg!.id
-        }
-      });
-      if (res.ok) {
-        const notes = await res.json();
-        setNotesList(notes);
-      }
+      const notes = await client.getLeadNotes(lead.id);
+      setNotesList(notes);
     } catch (err) {
       console.error('Failed to load lead notes:', err);
     }
@@ -129,20 +122,11 @@ export const Leads: React.FC = () => {
   const handleImportCsv = async () => {
     if (!csvContent.trim()) return;
     try {
-      const res = await fetch('/api/v1/leads/import', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('teletrack_token')}`,
-          'x-organization-id': activeOrg!.id
-        },
-        body: JSON.stringify({ csv: csvContent })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setImportResult(data);
-        loadData();
-      }
+      const formData = new FormData();
+      formData.append('file', new Blob([csvContent], { type: 'text/csv' }), 'leads.csv');
+      const data = await client.importLeadsCsv(formData);
+      setImportResult(data);
+      loadData();
     } catch (err) {
       console.error('Failed to import CSV:', err);
     }
@@ -274,6 +258,30 @@ export const Leads: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <div className="px-6 py-4 bg-slate-50/50 border-t border-slate-100 flex items-center justify-between">
+          <p className="text-xs text-slate-500">
+            Page <span className="font-semibold text-slate-800">{page}</span> of{' '}
+            <span className="font-semibold text-slate-800">{totalPages}</span>
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setPage(p => Math.max(1, p - 1))}
+              disabled={page <= 1}
+              className="px-3 py-1 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              onClick={() => setPage(p => Math.min(totalPages, p + 1))}
+              disabled={page >= totalPages}
+              className="px-3 py-1 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed transition"
+            >
+              Next
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Add Lead Modal */}
@@ -332,6 +340,17 @@ export const Leads: React.FC = () => {
                 <option value="WON">WON</option>
               </select>
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Email Address (Optional)</label>
+            <input
+              type="email"
+              value={email}
+              onChange={e => setEmail(e.target.value)}
+              placeholder="lead@company.com"
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-blue-500"
+            />
           </div>
 
           <div>

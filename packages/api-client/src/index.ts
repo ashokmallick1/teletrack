@@ -52,6 +52,15 @@ export interface ApiClientOptions {
   getOrganizationId?: () => string | null | Promise<string | null>;
 }
 
+export class ApiError extends Error {
+  public readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 export class TeleTrackApiClient {
   private baseUrl: string;
   private getToken?: () => string | null | Promise<string | null>;
@@ -63,23 +72,37 @@ export class TeleTrackApiClient {
     this.getOrganizationId = options.getOrganizationId;
   }
 
+  private buildQuery(params?: Record<string, any>): string {
+    if (!params) return '';
+    const sp = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') {
+        sp.append(k, String(v));
+      }
+    }
+    const qs = sp.toString();
+    return qs ? `?${qs}` : '';
+  }
+
   private async request<T>(
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
     const headers = new Headers(options.headers || {});
-    headers.set('Content-Type', 'application/json');
+    if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
 
     if (this.getToken) {
       const token = await this.getToken();
-      if (token) {
+      if (token && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${token}`);
       }
     }
 
     if (this.getOrganizationId) {
       const orgId = await this.getOrganizationId();
-      if (orgId) {
+      if (orgId && !headers.has('x-organization-id')) {
         headers.set('x-organization-id', orgId);
       }
     }
@@ -97,7 +120,11 @@ export class TeleTrackApiClient {
       } catch {
         errorBody = { message: response.statusText };
       }
-      throw new Error(errorBody.message || `Request failed with status ${response.status}`);
+      throw new ApiError(errorBody.message || errorBody.error || `Request failed with status ${response.status}`, response.status);
+    }
+
+    if (response.status === 204) {
+      return undefined as unknown as T;
     }
 
     return response.json();
@@ -105,11 +132,7 @@ export class TeleTrackApiClient {
 
   // Auth & Org
   async getMe(): Promise<{ user: UserProfile; memberships: OrganizationMembership[] }> {
-    try {
-      return await this.request('/api/v1/auth/me');
-    } catch {
-      return await this.request('/api/v1/me');
-    }
+    return this.request('/api/v1/auth/me');
   }
 
   async getOrganizations(): Promise<Organization[]> {
@@ -191,8 +214,7 @@ export class TeleTrackApiClient {
 
   // Call Events
   async getCallEvents(params?: Record<string, any>): Promise<PaginatedResult<CallEvent>> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/call-events${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/call-events${this.buildQuery(params)}`);
   }
 
   async ingestBatch(data: IngestBatchRequest, deviceApiKey: string): Promise<IngestBatchResponse> {
@@ -219,6 +241,10 @@ export class TeleTrackApiClient {
     return `${this.baseUrl}/api/v1/call-recordings/${callId}/audio`;
   }
 
+  async getSignedAudioUrl(callId: string): Promise<{ success: boolean; audioUrl: string; expiresInSeconds: number }> {
+    return this.request(`/api/v1/call-recordings/${callId}/audio-url`);
+  }
+
   async clearDemoCalls(): Promise<{ message: string; deletedCount: number }> {
     return this.request('/api/v1/call-events/clear-demo', {
       method: 'POST'
@@ -226,35 +252,32 @@ export class TeleTrackApiClient {
   }
 
   async exportCallEventsCsv(params?: Record<string, any>): Promise<string> {
-    const query = new URLSearchParams(params).toString();
+    const query = this.buildQuery(params);
     const token = this.getToken ? await this.getToken() : null;
     const orgId = this.getOrganizationId ? await this.getOrganizationId() : null;
-    const url = `${this.baseUrl}/api/v1/call-events/export${query ? `?${query}` : ''}`;
-    
+    const url = `${this.baseUrl}/api/v1/call-events/export/csv${query}`;
+
     const res = await fetch(url, {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(orgId ? { 'x-organization-id': orgId } : {})
       }
     });
-    if (!res.ok) throw new Error('Failed to export CSV');
+    if (!res.ok) throw new ApiError('Failed to export CSV', res.status);
     return res.text();
   }
 
   // Analytics
   async getAnalyticsOverview(params?: { startDate?: string; endDate?: string }): Promise<AnalyticsOverview> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/analytics/overview${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/analytics/overview${this.buildQuery(params)}`);
   }
 
   async getDailyTrends(params?: { startDate?: string; endDate?: string }): Promise<DailyCallTrend[]> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/analytics/calls${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/analytics/calls${this.buildQuery(params)}`);
   }
 
   async getEmployeePerformance(params?: { startDate?: string; endDate?: string }): Promise<EmployeePerformance[]> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/analytics/employees${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/analytics/employees${this.buildQuery(params)}`);
   }
 
   async getSyncHealth(): Promise<DeviceSyncHealth[]> {
@@ -274,8 +297,7 @@ export class TeleTrackApiClient {
 
   // Leads
   async getLeads(params?: Record<string, any>): Promise<PaginatedResult<Lead>> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/leads${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/leads${this.buildQuery(params)}`);
   }
 
   async createLead(data: Partial<Lead>): Promise<Lead> {
@@ -292,6 +314,10 @@ export class TeleTrackApiClient {
     });
   }
 
+  async getLeadNotes(leadId: string): Promise<LeadNote[]> {
+    return this.request(`/api/v1/leads/${leadId}/notes`);
+  }
+
   async addLeadNote(leadId: string, note: string): Promise<LeadNote> {
     return this.request(`/api/v1/leads/${leadId}/notes`, {
       method: 'POST',
@@ -299,23 +325,42 @@ export class TeleTrackApiClient {
     });
   }
 
-  async getFollowUps(): Promise<FollowUpTask[]> {
-    return this.request('/api/v1/follow-ups');
+  async getFollowUps(employeeId?: string): Promise<FollowUpTask[]> {
+    return this.request(`/api/v1/follow-ups${this.buildQuery({ employeeId })}`);
+  }
+
+  async createFollowUp(data: {
+    leadId: string;
+    assignedEmployeeId?: string;
+    title: string;
+    notes?: string;
+    scheduledAt: string;
+  }): Promise<FollowUpTask> {
+    return this.request('/api/v1/follow-ups', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  }
+
+  async updateFollowUp(
+    taskId: string,
+    data: { title?: string; notes?: string; scheduledAt?: string; isCompleted?: boolean }
+  ): Promise<FollowUpTask> {
+    return this.request(`/api/v1/follow-ups/${taskId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data)
+    });
+  }
+
+  async deleteFollowUp(taskId: string): Promise<{ success: boolean }> {
+    return this.request(`/api/v1/follow-ups/${taskId}`, { method: 'DELETE' });
   }
 
   async importLeadsCsv(formData: FormData): Promise<{ inserted: number; errors: number }> {
-    const token = this.getToken ? await this.getToken() : null;
-    const orgId = this.getOrganizationId ? await this.getOrganizationId() : null;
-    const res = await fetch(`${this.baseUrl}/api/v1/leads/import`, {
+    return this.request('/api/v1/leads/import', {
       method: 'POST',
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(orgId ? { 'x-organization-id': orgId } : {})
-      },
       body: formData
     });
-    if (!res.ok) throw new Error('Failed to import leads');
-    return res.json();
   }
 
   // Settings & Admin
@@ -327,8 +372,13 @@ export class TeleTrackApiClient {
   }
 
   async getAuditLogs(params?: Record<string, any>): Promise<PaginatedResult<AuditLog>> {
-    const query = new URLSearchParams(params).toString();
-    return this.request(`/api/v1/audit-logs${query ? `?${query}` : ''}`);
+    return this.request(`/api/v1/audit-logs${this.buildQuery(params)}`);
+  }
+
+  async revokeDesktopDevice(deviceId: string): Promise<{ success: boolean }> {
+    return this.request(`/api/v1/desktop/devices/${deviceId}/revoke`, {
+      method: 'POST'
+    });
   }
 
   async getAdminOrganizations(): Promise<any[]> {

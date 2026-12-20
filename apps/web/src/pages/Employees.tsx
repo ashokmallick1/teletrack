@@ -25,6 +25,8 @@ import {
 } from 'lucide-react';
 import { OrganizationMembership, Team, UserRole, EmployeeCredentials } from '@teletrack/shared-types';
 import { Modal } from '../components/Modal';
+import { QrCodeCanvas } from '../components/QrCodeCanvas';
+import { generateSecureTempPassword } from '../utils/sanitize';
 
 export const Employees: React.FC = () => {
   const { client, activeOrg, activeMembership, user } = useAuth();
@@ -43,7 +45,9 @@ export const Employees: React.FC = () => {
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('Pass@2026');
+  const [usernameTouched, setUsernameTouched] = useState(false);
+  const [emailTouched, setEmailTouched] = useState(false);
+  const [password, setPassword] = useState(() => generateSecureTempPassword(12));
   const [showPassword, setShowPassword] = useState(false);
   const [role, setRole] = useState<UserRole>('EMPLOYEE');
   const [teamId, setTeamId] = useState('');
@@ -90,6 +94,7 @@ export const Employees: React.FC = () => {
   // Enrollment Token Modal
   const [tokenEmployee, setTokenEmployee] = useState<OrganizationMembership | null>(null);
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
+  const [generatedQrData, setGeneratedQrData] = useState<string | null>(null);
   const [tokenLoading, setTokenLoading] = useState(false);
 
   // Create Team Modal
@@ -124,16 +129,14 @@ export const Employees: React.FC = () => {
     loadData();
   }, [activeOrg]);
 
-  // Generate friendly random password e.g. Pass@4821
-  const generateRandomPassword = () => {
-    const num = Math.floor(1000 + Math.random() * 9000);
-    return `Pass@${num}`;
-  };
+  const generateRandomPassword = () => generateSecureTempPassword(12);
 
   const handleOpenAddModal = () => {
     setFullName('');
     setUsername('');
     setEmail('');
+    setUsernameTouched(false);
+    setEmailTouched(false);
     setPassword(generateRandomPassword());
     setShowPassword(false);
     setRole('EMPLOYEE');
@@ -143,15 +146,15 @@ export const Employees: React.FC = () => {
     setIsInviteModalOpen(true);
   };
 
-  // Auto-generate username from full name if username is empty or unmodified
+  // Auto-generate username/email only while untouched by the user
   const handleFullNameChange = (val: string) => {
     setFullName(val);
     const suggested = val.toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (suggested && (!username || username === fullName.toLowerCase().replace(/[^a-z0-9]/g, ''))) {
+    if (!usernameTouched) {
       setUsername(suggested);
-      if (!email || email.includes('@')) {
-        setEmail(`${suggested}@${activeOrg?.slug || 'company'}.local`);
-      }
+    }
+    if (!emailTouched) {
+      setEmail(suggested ? `${suggested}@${activeOrg?.slug || 'company'}.local` : '');
     }
   };
 
@@ -162,6 +165,8 @@ export const Employees: React.FC = () => {
     setTimeout(() => setCopiedJoinCode(false), 2000);
   };
 
+  const portalOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+
   const buildWelcomeMessage = (creds: {
     fullName: string;
     username: string;
@@ -170,22 +175,22 @@ export const Employees: React.FC = () => {
     orgSlug?: string;
     orgName?: string;
   }) => {
-    return `👋 *Welcome to TeleTrack!*
-🏢 *Company:* ${creds.orgName || activeOrg?.name}
-👤 *Name:* ${creds.fullName}
-🆔 *User ID:* ${creds.username}
-📧 *Email:* ${creds.email}
-🔑 *Password:* ${creds.password || '(Contact Admin)'}
-🏢 *Organization Join Code:* ${creds.orgSlug || activeOrg?.slug}
+    return `Welcome to TeleTrack!
+Company: ${creds.orgName || activeOrg?.name}
+Name: ${creds.fullName}
+User ID: ${creds.username}
+Email: ${creds.email}
+Password: ${creds.password || '(Contact Admin)'}
+Organization Join Code: ${creds.orgSlug || activeOrg?.slug}
 
-📱 *Mobile App (Android APK):*
-https://teletrack.bhashaai.in/teletrack.apk
+Mobile App (Android APK):
+${portalOrigin}/teletrack.apk
 
-💻 *Windows Desktop Tracker:*
-https://teletrack.bhashaai.in/teletrack-desktop.zip
+Desktop Tracker Downloads:
+${portalOrigin}/downloads
 
-🌐 *Web Portal:*
-https://teletrack.bhashaai.in
+Web Portal:
+${portalOrigin}
 `;
   };
 
@@ -217,9 +222,9 @@ https://teletrack.bhashaai.in
         role,
         orgSlug: activeOrg?.slug || '',
         orgName: activeOrg?.name || 'Company',
-        apkDownloadUrl: 'https://teletrack.bhashaai.in/teletrack.apk',
-        desktopDownloadUrl: 'https://teletrack.bhashaai.in/teletrack-desktop.zip',
-        webPortalUrl: 'https://teletrack.bhashaai.in'
+        apkDownloadUrl: `${portalOrigin}/teletrack.apk`,
+        desktopDownloadUrl: `${portalOrigin}/downloads`,
+        webPortalUrl: portalOrigin
       });
       loadData();
     } catch (err: any) {
@@ -262,7 +267,7 @@ https://teletrack.bhashaai.in
       fullName: m.user?.fullName || 'Telecaller',
       username: uName,
       email: m.user?.email || '',
-      password: 'Password123! (or assigned password)',
+      password: '(Use assigned password or ask admin to reset)',
       orgSlug: activeOrg?.slug,
       orgName: activeOrg?.name
     });
@@ -307,10 +312,12 @@ https://teletrack.bhashaai.in
   const handleQuickToken = async (m: OrganizationMembership) => {
     setTokenEmployee(m);
     setGeneratedToken(null);
+    setGeneratedQrData(null);
     setTokenLoading(true);
     try {
       const res = await client.generateEnrollmentToken(m.id);
       setGeneratedToken(res.token);
+      setGeneratedQrData(res.qrData || null);
     } catch (err) {
       console.error('Failed to generate token:', err);
     } finally {
@@ -549,7 +556,7 @@ https://teletrack.bhashaai.in
                             </div>
                           ))}
                         </div>
-                      ) : (
+                      ) : canManageEmployees ? (
                         <button
                           onClick={() => handleQuickToken(m)}
                           className="inline-flex items-center gap-1 text-xs text-amber-700 bg-amber-50 hover:bg-amber-100 px-2 py-1 rounded border border-amber-200 transition"
@@ -558,6 +565,8 @@ https://teletrack.bhashaai.in
                           <QrCode className="h-3 w-3" />
                           <span>Link Handset</span>
                         </button>
+                      ) : (
+                        <span className="text-xs text-slate-400 italic">No handset linked</span>
                       )}
                     </td>
 
@@ -646,7 +655,7 @@ https://teletrack.bhashaai.in
               })}
               {filteredEmployees.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-6 py-12 text-center text-slate-400 text-sm">
+                  <td colSpan={canManageEmployees ? 6 : 5} className="px-6 py-12 text-center text-slate-400 text-sm">
                     {searchQuery ? `No telecallers match "${searchQuery}"` : 'No telecallers created yet. Click "Add Employee / User" to create one.'}
                   </td>
                 </tr>
@@ -700,7 +709,10 @@ https://teletrack.bhashaai.in
                   type="text"
                   required
                   value={username}
-                  onChange={e => setUsername(e.target.value)}
+                  onChange={e => {
+                    setUsernameTouched(true);
+                    setUsername(e.target.value);
+                  }}
                   placeholder="e.g. ramesh01"
                   className="w-full pl-7 pr-3 py-2 rounded-lg border border-slate-300 text-sm font-mono font-medium focus:outline-none focus:border-blue-500"
                 />
@@ -728,7 +740,7 @@ https://teletrack.bhashaai.in
                   required
                   value={password}
                   onChange={e => setPassword(e.target.value)}
-                  placeholder="Pass@2026"
+                  placeholder="Minimum 8 characters"
                   className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
                 />
                 <button
@@ -752,7 +764,10 @@ https://teletrack.bhashaai.in
               <input
                 type="email"
                 value={email}
-                onChange={e => setEmail(e.target.value)}
+                onChange={e => {
+                  setEmailTouched(true);
+                  setEmail(e.target.value);
+                }}
                 placeholder={`${username || 'user'}@${activeOrg?.slug || 'company'}.local`}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-blue-500"
               />
@@ -1000,7 +1015,8 @@ https://teletrack.bhashaai.in
                 required
                 value={resetPasswordVal}
                 onChange={e => setResetPasswordVal(e.target.value)}
-                placeholder="Pass@2026"
+                placeholder="Minimum 8 characters"
+                minLength={8}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
               />
             </div>
@@ -1125,7 +1141,12 @@ https://teletrack.bhashaai.in
             <p className="py-6 text-sm text-slate-500">Generating token...</p>
           ) : generatedToken ? (
             <>
-              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
+                {generatedQrData && (
+                  <div className="flex justify-center">
+                    <QrCodeCanvas value={generatedQrData} size={172} alt="Android enrollment QR code" />
+                  </div>
+                )}
                 <p className="text-xs uppercase font-bold text-slate-400 mb-2">Single-Use Enrollment Token</p>
                 <div className="flex items-center justify-center gap-2">
                   <span className="font-mono text-lg font-bold tracking-wider text-blue-600 bg-white px-4 py-2 rounded-xl border border-blue-200 shadow-sm">

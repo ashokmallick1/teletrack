@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
-import { ZodSchema, ZodError } from 'zod';
+import { ZodType, ZodError } from 'zod';
 
-export function validateBody(schema: ZodSchema<any>) {
+export function validateBody(schema: ZodType<any>) {
   return (req: Request, res: Response, next: NextFunction): void => {
     try {
       req.body = schema.parse(req.body);
@@ -10,7 +10,7 @@ export function validateBody(schema: ZodSchema<any>) {
       if (err instanceof ZodError) {
         res.status(400).json({
           error: 'Validation Error',
-          details: err.errors.map(e => ({
+          details: err.issues.map(e => ({
             field: e.path.join('.'),
             message: e.message
           }))
@@ -22,7 +22,7 @@ export function validateBody(schema: ZodSchema<any>) {
   };
 }
 
-export function validateQuery(schema: ZodSchema<any>) {
+export function validateQuery(schema: ZodType<any>) {
   return (req: Request, res: Response, next: NextFunction): void => {
     try {
       req.query = schema.parse(req.query);
@@ -31,7 +31,7 @@ export function validateQuery(schema: ZodSchema<any>) {
       if (err instanceof ZodError) {
         res.status(400).json({
           error: 'Validation Error',
-          details: err.errors.map(e => ({
+          details: err.issues.map(e => ({
             field: e.path.join('.'),
             message: e.message
           }))

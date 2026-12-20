@@ -24,8 +24,12 @@ import {
 import { AuditLog, WebhookConfig, EvolutionInstanceConfig } from '@teletrack/shared-types';
 
 export const Settings: React.FC = () => {
-  const { client, activeOrg, activeMembership } = useAuth();
+  const { client, activeOrg, activeMembership, user, refreshAuthData } = useAuth();
   const [activeTab, setActiveTab] = useState<'general' | 'privacy' | 'subscription' | 'audit' | 'webhooks' | 'evolution'>('general');
+  const isOrgAdmin =
+    Boolean(user?.isSuperAdmin) ||
+    activeMembership?.role === 'ORG_OWNER' ||
+    activeMembership?.role === 'ORG_ADMIN';
 
   // Form states
   const [name, setName] = useState(activeOrg?.name || '');
@@ -33,7 +37,8 @@ export const Settings: React.FC = () => {
   const [retentionDays, setRetentionDays] = useState(activeOrg?.retentionDays || 90);
   const [maskPhoneNumbers, setMaskPhoneNumbers] = useState(activeOrg?.maskPhoneNumbers || false);
   const [saving, setSaving] = useState(false);
-  const [saveSuccess, setSaveSuccess] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
 
   // Webhook states
@@ -44,11 +49,11 @@ export const Settings: React.FC = () => {
 
   // Evolution API states
   const [evolutionConfig, setEvolutionConfig] = useState<EvolutionInstanceConfig | null>(null);
-  const [evoApiUrl, setEvoApiUrl] = useState('https://introduce-whether-threaded-suited.trycloudflare.com');
-  const [evoApiKey, setEvoApiKey] = useState('teletrack_evolution_secret_key_2026');
-  const [evoInstanceName, setEvoInstanceName] = useState('teletrack-sales-bot');
+  const [evoApiUrl, setEvoApiUrl] = useState('');
+  const [evoApiKey, setEvoApiKey] = useState('');
+  const [evoInstanceName, setEvoInstanceName] = useState('');
   const [showPairingModal, setShowPairingModal] = useState(false);
-  const [testWhatsAppPhone, setTestWhatsAppPhone] = useState('+91 98201 12345');
+  const [testWhatsAppPhone, setTestWhatsAppPhone] = useState('');
   const [testWhatsAppStatus, setTestWhatsAppStatus] = useState<any>(null);
   const [sendingTestMsg, setSendingTestMsg] = useState(false);
 
@@ -59,14 +64,22 @@ export const Settings: React.FC = () => {
       setRetentionDays(activeOrg.retentionDays);
       setMaskPhoneNumbers(activeOrg.maskPhoneNumbers);
     }
-  }, [activeOrg]);
+    setAuditLogs([]);
+    setWebhooks([]);
+    setEvolutionConfig(null);
+    setEvoApiKey('');
+    setTestResult(null);
+    setTestWhatsAppStatus(null);
+    setActionError(null);
+  }, [activeOrg?.id, activeOrg?.name, activeOrg?.timezone, activeOrg?.retentionDays, activeOrg?.maskPhoneNumbers]);
 
   const loadAuditLogs = async () => {
     try {
       const res = await client.getAuditLogs();
       setAuditLogs(res.data);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load audit logs:', err);
+      setActionError(err?.message || 'Failed to load audit logs.');
     }
   };
 
@@ -74,12 +87,15 @@ export const Settings: React.FC = () => {
     try {
       const res = await client.getWebhooks();
       if (res.data) setWebhooks(res.data);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load webhooks:', err);
+      setActionError(err?.message || 'Failed to load webhooks.');
     }
   };
 
   useEffect(() => {
+    if (!isOrgAdmin || !activeOrg) return;
+    setActionError(null);
     if (activeTab === 'audit') {
       loadAuditLogs();
     } else if (activeTab === 'webhooks') {
@@ -87,69 +103,76 @@ export const Settings: React.FC = () => {
     } else if (activeTab === 'evolution') {
       loadEvolutionStatus();
     }
-  }, [activeTab]);
+  }, [activeTab, activeOrg?.id, isOrgAdmin]);
 
   const loadEvolutionStatus = async () => {
     try {
       const res = await client.getEvolutionStatus();
       if (res.data) {
         setEvolutionConfig(res.data);
-        if (res.data.apiUrl) setEvoApiUrl(res.data.apiUrl);
-        if (res.data.apiKey) setEvoApiKey(res.data.apiKey);
-        if (res.data.instanceName) setEvoInstanceName(res.data.instanceName);
+        setEvoApiUrl(res.data.apiUrl || '');
+        setEvoInstanceName(res.data.instanceName || '');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load evolution status:', err);
+      setActionError(err?.message || 'Failed to load Evolution API status.');
     }
   };
 
   const handleConnectEvo = async () => {
     try {
-      const res = await client.connectEvolution(evoInstanceName);
+      setActionError(null);
+      const res = await client.connectEvolution(evoInstanceName || undefined);
       if (res.data) {
         setEvolutionConfig(res.data);
         setShowPairingModal(true);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to initiate evolution pairing:', err);
+      setActionError(err?.message || 'Failed to initiate WhatsApp pairing. Check Evolution API URL & key.');
     }
   };
 
   const handleDisconnectEvo = async () => {
     try {
-      await client.disconnectEvolution(evoInstanceName);
+      setActionError(null);
+      await client.disconnectEvolution(evoInstanceName || undefined);
       loadEvolutionStatus();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to disconnect evolution instance:', err);
+      setActionError(err?.message || 'Failed to disconnect WhatsApp instance.');
     }
   };
 
   const handleSaveEvoConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
+      setActionError(null);
       const res = await client.updateEvolutionConfig({
-        apiUrl: evoApiUrl,
-        apiKey: evoApiKey,
-        instanceName: evoInstanceName
+        apiUrl: evoApiUrl.trim(),
+        apiKey: evoApiKey.trim(),
+        instanceName: evoInstanceName.trim()
       });
       if (res.data) {
         setEvolutionConfig(res.data);
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 2500);
+        setEvoApiKey('');
+        setSaveSuccess('Evolution API settings saved.');
+        setTimeout(() => setSaveSuccess(null), 2500);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to update evolution config:', err);
+      setActionError(err?.message || 'Failed to update Evolution API settings.');
     }
   };
 
   const handleSendTestWhatsApp = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!testWhatsAppPhone) return;
+    if (!testWhatsAppPhone.trim()) return;
     setSendingTestMsg(true);
     setTestWhatsAppStatus(null);
     try {
       const res = await client.sendEvolutionMessage({
-        phoneNumber: testWhatsAppPhone,
+        phoneNumber: testWhatsAppPhone.trim(),
         messageText: '',
         templateId: 'tmpl-quotation',
         variables: {
@@ -157,9 +180,9 @@ export const Settings: React.FC = () => {
           callerName: activeMembership?.user?.fullName || 'TeleTrack Enterprise Sales'
         }
       });
-      setTestWhatsAppStatus(res.data);
+      setTestWhatsAppStatus({ ...res.data, success: true });
     } catch (err: any) {
-      setTestWhatsAppStatus({ success: false, note: err.message });
+      setTestWhatsAppStatus({ success: false, note: err?.message || 'Failed to dispatch message.' });
     } finally {
       setSendingTestMsg(false);
     }
@@ -167,27 +190,33 @@ export const Settings: React.FC = () => {
 
   const handleCreateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newWebhookUrl) return;
+    if (!newWebhookUrl.trim()) return;
     try {
+      setActionError(null);
       const res = await client.createWebhook({
-        url: newWebhookUrl,
+        url: newWebhookUrl.trim(),
         events: ['call.completed', 'recording.analyzed', 'lead.qualified']
       });
       if (res.data) {
         setWebhooks(prev => [...prev, res.data]);
         setNewWebhookUrl('');
+        setSaveSuccess('Webhook registered.');
+        setTimeout(() => setSaveSuccess(null), 2500);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to create webhook:', err);
+      setActionError(err?.message || 'Failed to register webhook endpoint.');
     }
   };
 
   const handleDeleteWebhook = async (id: string) => {
     try {
+      setActionError(null);
       await client.deleteWebhook(id);
       setWebhooks(prev => prev.filter(w => w.id !== id));
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to delete webhook:', err);
+      setActionError(err?.message || 'Failed to delete webhook.');
     }
   };
 
@@ -196,9 +225,9 @@ export const Settings: React.FC = () => {
     setTestResult(null);
     try {
       const res = await client.testWebhook({ url: webhook.url, eventType: 'call.completed' });
-      setTestResult({ id: webhook.id, ...res });
+      setTestResult({ id: webhook.id, ...res, success: res.success !== false });
     } catch (err: any) {
-      setTestResult({ id: webhook.id, success: false, note: err.message });
+      setTestResult({ id: webhook.id, success: false, note: err?.message || 'Webhook delivery failed.' });
     } finally {
       setTestingWebhookId(null);
     }
@@ -208,6 +237,7 @@ export const Settings: React.FC = () => {
     e.preventDefault();
     if (!activeOrg) return;
     setSaving(true);
+    setActionError(null);
     try {
       await client.updateOrganizationSettings(activeOrg.id, {
         name,
@@ -215,14 +245,28 @@ export const Settings: React.FC = () => {
         retentionDays: Number(retentionDays),
         maskPhoneNumbers
       });
-      setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2500);
-    } catch (err) {
+      await refreshAuthData();
+      setSaveSuccess('Organization settings saved successfully!');
+      setTimeout(() => setSaveSuccess(null), 2500);
+    } catch (err: any) {
       console.error('Failed to update settings:', err);
+      setActionError(err?.message || 'Failed to save organization settings.');
     } finally {
       setSaving(false);
     }
   };
+
+  if (!isOrgAdmin) {
+    return (
+      <div className="max-w-xl bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3 shadow-sm">
+        <Shield className="h-10 w-10 text-amber-500 mx-auto" />
+        <h1 className="text-lg font-bold text-slate-900">Administrator Access Required</h1>
+        <p className="text-sm text-slate-500">
+          Organization settings, webhooks, WhatsApp integration, and audit logs are restricted to organization owners and administrators.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -234,10 +278,10 @@ export const Settings: React.FC = () => {
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-slate-200 gap-6">
+      <div className="flex border-b border-slate-200 gap-6 overflow-x-auto no-scrollbar">
         <button
           onClick={() => setActiveTab('general')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap ${
             activeTab === 'general' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -245,7 +289,7 @@ export const Settings: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('privacy')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap ${
             activeTab === 'privacy' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -253,7 +297,7 @@ export const Settings: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('subscription')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap ${
             activeTab === 'subscription' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -261,7 +305,7 @@ export const Settings: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('audit')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap ${
             activeTab === 'audit' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -269,7 +313,7 @@ export const Settings: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('evolution')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition flex items-center gap-1.5 ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition flex items-center gap-1.5 whitespace-nowrap ${
             activeTab === 'evolution' ? 'border-emerald-600 text-emerald-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -278,7 +322,7 @@ export const Settings: React.FC = () => {
         </button>
         <button
           onClick={() => setActiveTab('webhooks')}
-          className={`pb-3 text-sm font-semibold border-b-2 transition ${
+          className={`pb-3 text-sm font-semibold border-b-2 transition whitespace-nowrap ${
             activeTab === 'webhooks' ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500 hover:text-slate-800'
           }`}
         >
@@ -289,7 +333,17 @@ export const Settings: React.FC = () => {
       {saveSuccess && (
         <div className="p-4 bg-emerald-50 rounded-xl border border-emerald-200 text-emerald-800 flex items-center gap-2 text-sm font-medium">
           <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
-          <span>Organization settings saved successfully!</span>
+          <span>{saveSuccess}</span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="p-4 bg-rose-50 rounded-xl border border-rose-200 text-rose-800 flex items-center justify-between gap-2 text-sm font-medium">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-5 w-5 text-rose-600 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button onClick={() => setActionError(null)} className="text-rose-500 hover:text-rose-700 font-bold">✕</button>
         </div>
       )}
 
@@ -406,11 +460,9 @@ export const Settings: React.FC = () => {
 
           <div className="grid grid-cols-2 gap-4">
             <div className="p-4 rounded-xl border border-slate-100 bg-slate-50">
-              <p className="text-xs font-semibold text-slate-500 uppercase">Enrolled Handsets</p>
-              <p className="text-2xl font-bold text-slate-900 mt-1">2 / {activeOrg?.maxDevices || 25}</p>
-              <div className="w-full bg-slate-200 rounded-full h-1.5 mt-2">
-                <div className="bg-blue-600 h-1.5 rounded-full" style={{ width: '8%' }}></div>
-              </div>
+              <p className="text-xs font-semibold text-slate-500 uppercase">Device Quota</p>
+              <p className="text-2xl font-bold text-slate-900 mt-1">{activeOrg?.maxDevices || 25} Handsets</p>
+              <p className="text-xs text-slate-400 mt-2">Managed by platform admin</p>
             </div>
             <div className="p-4 rounded-xl border border-slate-100 bg-slate-50">
               <p className="text-xs font-semibold text-slate-500 uppercase">Retention Period</p>
@@ -553,15 +605,35 @@ export const Settings: React.FC = () => {
 
                   {/* Test payload result toast/banner */}
                   {testResult && testResult.id === w.id && (
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 space-y-1 animate-in fade-in">
+                    <div
+                      className={`p-3 rounded-xl text-xs space-y-1 border ${
+                        testResult.success
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
                       <div className="flex items-center gap-1.5 font-bold">
-                        <Check className="h-3.5 w-3.5 text-emerald-600" />
-                        <span>Payload Dispatched Successfully! Status: {testResult.status}</span>
+                        {testResult.success ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        ) : (
+                          <AlertCircle className="h-3.5 w-3.5 text-rose-600" />
+                        )}
+                        <span>
+                          {testResult.success
+                            ? `Payload Dispatched Successfully (Status: ${testResult.status})`
+                            : `Webhook Delivery Failed${testResult.status ? ` (Status: ${testResult.status})` : ''}`}
+                        </span>
                       </div>
-                      {testResult.note && <p className="text-[11px] text-emerald-700">{testResult.note}</p>}
-                      <pre className="p-2 bg-white/80 rounded border border-emerald-100 font-mono text-[10px] overflow-x-auto text-slate-700">
-                        {JSON.stringify(testResult.payload, null, 2)}
-                      </pre>
+                      {testResult.note && (
+                        <p className={`text-[11px] ${testResult.success ? 'text-emerald-700' : 'text-rose-700'}`}>
+                          {testResult.note}
+                        </p>
+                      )}
+                      {testResult.payload && (
+                        <pre className="p-2 bg-white/80 rounded border border-slate-200 font-mono text-[10px] overflow-x-auto text-slate-700">
+                          {JSON.stringify(testResult.payload, null, 2)}
+                        </pre>
+                      )}
                     </div>
                   )}
                 </div>
@@ -645,16 +717,16 @@ export const Settings: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-400 font-bold uppercase block">Linked Phone</span>
-                <span className="font-bold text-slate-800 text-sm">{evolutionConfig?.pairedNumber || '+91-98201-99887'}</span>
+                <span className="font-bold text-slate-800 text-sm">{evolutionConfig?.pairedNumber || 'Not linked'}</span>
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-400 font-bold uppercase block">WhatsApp Profile</span>
-                <span className="font-bold text-slate-800 text-sm">{evolutionConfig?.profileName || 'TeleTrack Sales Bot'}</span>
+                <span className="font-bold text-slate-800 text-sm">{evolutionConfig?.profileName || 'Unconfigured'}</span>
               </div>
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
                 <span className="text-[10px] text-slate-400 font-bold uppercase block">Last Synced</span>
                 <span className="font-bold text-slate-800 text-sm">
-                  {evolutionConfig?.lastConnectedAt ? new Date(evolutionConfig.lastConnectedAt).toLocaleTimeString() : 'Active Now'}
+                  {evolutionConfig?.lastConnectedAt ? new Date(evolutionConfig.lastConnectedAt).toLocaleTimeString() : 'Never'}
                 </span>
               </div>
             </div>
@@ -689,16 +761,34 @@ export const Settings: React.FC = () => {
             </form>
 
             {testWhatsAppStatus && (
-              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl text-xs text-emerald-900 space-y-1">
+              <div
+                className={`p-3.5 rounded-2xl text-xs space-y-1 border ${
+                  testWhatsAppStatus.success
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
                 <div className="flex items-center gap-1.5 font-bold">
-                  <Check className="h-4 w-4 text-emerald-600" />
-                  <span>WhatsApp Message Dispatched! Status: {testWhatsAppStatus.status || 'SENT'}</span>
+                  {testWhatsAppStatus.success ? (
+                    <Check className="h-4 w-4 text-emerald-600" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 text-rose-600" />
+                  )}
+                  <span>
+                    {testWhatsAppStatus.success
+                      ? `WhatsApp Message Dispatched (Status: ${testWhatsAppStatus.status || 'SENT'})`
+                      : 'WhatsApp Message Dispatch Failed'}
+                  </span>
                 </div>
-                <div className="text-[11px] font-mono text-emerald-700">
-                  Message ID: {testWhatsAppStatus.messageId} • Number: {testWhatsAppStatus.phoneNumber}
-                </div>
+                {testWhatsAppStatus.messageId && (
+                  <div className="text-[11px] font-mono text-emerald-700">
+                    Message ID: {testWhatsAppStatus.messageId} • Number: {testWhatsAppStatus.phoneNumber}
+                  </div>
+                )}
                 {testWhatsAppStatus.note && (
-                  <p className="text-[11px] text-emerald-800 italic">{testWhatsAppStatus.note}</p>
+                  <p className={`text-[11px] italic ${testWhatsAppStatus.success ? 'text-emerald-800' : 'text-rose-800'}`}>
+                    {testWhatsAppStatus.note}
+                  </p>
                 )}
               </div>
             )}
@@ -758,8 +848,13 @@ export const Settings: React.FC = () => {
                   type="password"
                   value={evoApiKey}
                   onChange={e => setEvoApiKey(e.target.value)}
+                  placeholder="Leave blank to keep existing server-stored key"
+                  autoComplete="new-password"
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 font-mono text-xs focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  For security, stored API keys are never returned to the browser.
+                </p>
               </div>
 
               <div className="flex justify-end">
@@ -783,7 +878,7 @@ export const Settings: React.FC = () => {
                 <div>
                   <h3 className="text-lg font-black text-slate-900">Pair WhatsApp Business</h3>
                   <p className="text-xs text-slate-500 mt-1">
-                    Open WhatsApp on your phone $\rightarrow$ Settings $\rightarrow$ <strong>Linked Devices</strong> $\rightarrow$ <strong>Link a Device</strong> and point your camera here:
+                    Open WhatsApp on your phone → Settings → <strong>Linked Devices</strong> → <strong>Link a Device</strong> and point your camera here:
                   </p>
                 </div>
 

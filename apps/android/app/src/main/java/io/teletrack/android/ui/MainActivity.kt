@@ -2,8 +2,11 @@ package io.teletrack.android.ui
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.lifecycleScope
 import io.teletrack.android.repository.CallRepository
 import io.teletrack.android.security.TokenStorage
 import io.teletrack.android.ui.screens.diagnostics.SyncDiagnosticsScreen
@@ -12,8 +15,6 @@ import io.teletrack.android.ui.screens.home.HomeScreen
 import io.teletrack.android.ui.screens.manual.ManualCallLogScreen
 import io.teletrack.android.ui.screens.settings.SettingsScreen
 import io.teletrack.android.ui.theme.TeleTrackTheme
-
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -25,8 +26,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        tokenStorage = TokenStorage(this)
-        repository = CallRepository(this)
+        tokenStorage = TokenStorage(applicationContext)
+        repository = CallRepository(applicationContext)
 
         if (tokenStorage.isEnrolled) {
             repository.schedulePeriodicSync(15)
@@ -34,8 +35,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             TeleTrackTheme {
-                var currentScreen by remember {
+                var currentScreen by rememberSaveable {
                     mutableStateOf(if (tokenStorage.isEnrolled) "home" else "enrollment")
+                }
+
+                // Return to home on system back from sub-screens
+                BackHandler(enabled = currentScreen != "home" && currentScreen != "enrollment") {
+                    currentScreen = "home"
                 }
 
                 when (currentScreen) {
@@ -44,9 +50,6 @@ class MainActivity : ComponentActivity() {
                             onEnrollmentSuccess = {
                                 repository.schedulePeriodicSync(15)
                                 repository.triggerBackgroundSync()
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    repository.syncNowDirect()
-                                }
                                 currentScreen = "home"
                             }
                         )

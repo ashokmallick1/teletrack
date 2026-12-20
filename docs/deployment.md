@@ -1,80 +1,33 @@
 # Deployment & DevOps Guide
 
-## 1. Local Development Setup
+## 1. Prerequisites
+- Node.js >= 22 (tested on Node 24) & npm >= 10
+- Docker & Docker Compose (optional for containerized runs)
+- OpenJDK 21 & Android SDK API 34/35 (for Android APK builds)
 
-### 1.1 Prerequisites
-- Node.js >= 18 (Tested on Node.js 24)
-- npm >= 9 (Tested on npm 11)
-- Java JDK >= 17 (Tested on OpenJDK 21)
-- Android SDK (API 34/35)
-
-### 1.2 Quickstart Run
+## 2. Local Development
+Copy `.env.example` to `.env`, configure secrets (minimum 32-byte `JWT_SECRET` in production), and start services:
 ```bash
-# 1. Install all dependencies across monorepo workspaces
 npm install
-
-# 2. Build packages
 npm run build --workspace=@teletrack/shared-types
 npm run build --workspace=@teletrack/api-client
-
-# 3. Start Backend API (Port 4000)
-npm run dev --workspace=services/api
-
-# 4. In a separate terminal, start Web Application (Port 3000)
-npm run dev --workspace=apps/web
+npm run dev --workspace=@teletrack/api
+npm run dev --workspace=@teletrack/web
 ```
 
----
+## 3. Docker & Compose
+- `Dockerfile.api` and `services/api/Dockerfile` use multi-stage builds, `npm ci`, pinned Node 22.14 tags, non-root `teletrack` user, and `/health` `HEALTHCHECK`. No `.env`, `data/`, or API keys are baked into images.
+- `Dockerfile.web` serves the built SPA behind hardened `nginx.conf` (`server_tokens off`, security headers repeated in static locations, safe binary MIME types).
+- `docker-compose.yml` requires `POSTGRES_PASSWORD` and `JWT_SECRET` via `.env`, binds API to `127.0.0.1:4000`, omits public Postgres port exposure, and loads migrations `001`–`003` (no demo seed).
+- `docker-compose.evolution.yml` pins `evoapicloud/evolution-api:v2.3.7` and requires `EVOLUTION_API_KEY` and `EVOLUTION_WEBHOOK_URL`.
 
-## 2. Docker & Containerized Deployment
+## 4. Coolify Deployment
+`deploy-coolify-service.cjs` reads **all** tokens, passwords, URLs, and Coolify UUIDs strictly from environment variables (`COOLIFY_API_URL`, `COOLIFY_API_TOKEN`, `COOLIFY_PROJECT_UUID`, `COOLIFY_SERVER_UUID`, `COOLIFY_DESTINATION_UUID`, `JWT_SECRET`, `CORS_ORIGINS`, `PUBLIC_WEB_URL`, `PUBLIC_API_URL`, `EVOLUTION_DB_PASSWORD`, `EVOLUTION_API_KEY`, `EVOLUTION_WEBHOOK_SECRET`, optional `CLOUDFLARE_TUNNEL_TOKEN`).
 
-A multi-stage `Dockerfile` is provided for the API service:
+> [!IMPORTANT]
+> If upgrading from an earlier revision where secrets were present in repo history, rotate the Coolify API token, Evolution API key, Postgres password, and `JWT_SECRET` immediately on the host.
 
-```dockerfile
-# Run with Docker Compose
-docker compose up -d
-```
-
----
-
-## 3. Production Cloud Hosting
-
-### 3.1 Web Frontend on Vercel
-1. Connect GitHub repository to Vercel.
-2. Set Root Directory to `apps/web`.
-3. Set Build Command to `npm run build`.
-4. Set Output Directory to `dist`.
-5. Configure environment variable:
-   - `VITE_API_URL`: `https://api.yourdomain.com`
-
-### 3.2 Backend API on Railway
-1. Create new Railway project from GitHub repo.
-2. Set Root Directory to `services/api`.
-3. Configure environment variables:
-   - `PORT`: `4000`
-   - `NODE_ENV`: `production`
-   - `JWT_SECRET`: `<secure_random_hex>`
-   - `DATABASE_URL`: `postgresql://postgres:<password>@<host>:5432/<db>`
-
-### 3.3 Supabase Database Setup
-1. Create new Supabase Project.
-2. Navigate to SQL Editor.
-3. Apply migration `database/migrations/001_initial_schema.sql`.
-4. (Optional) Run seed `database/seed/seed.sql` for initial demonstration data.
-
----
-
-## 4. Building the Android Application
-
-To build the debug APK:
-```bash
-cd apps/android
-./gradlew assembleDebug
-```
-The resulting APK is generated at:
-`apps/android/app/build/outputs/apk/debug/app-debug.apk`
-
-To run local unit tests on the Android application:
-```bash
-./gradlew test
-```
+## 5. Desktop & Android Packaging
+- **Android**: `cd apps/android && ./gradlew testDebugUnitTest assembleDebug` (signed release APK requires keystore credentials injected via CI/local env, never committed).
+- **Desktop**: Electron Builder config in `apps/desktop/electron-builder.yml` defines Windows NSIS, macOS universal DMG, and Linux AppImage/deb targets.
+- **CI**: `.github/workflows/ci.yml` builds all Node workspaces, runs isolated API & web tests, builds/tests Android debug, and runs Gitleaks secret scanning.

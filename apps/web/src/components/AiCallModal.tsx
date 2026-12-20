@@ -56,29 +56,67 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [activeTab, setActiveTab] = useState<'TRANSCRIPT' | 'OVERVIEW' | 'SCORECARD'>('OVERVIEW');
   const [reanalyzing, setReanalyzing] = useState(false);
+  const [reanalyzeError, setReanalyzeError] = useState<string | null>(null);
   const [copiedTranscript, setCopiedTranscript] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [audioLoading, setAudioLoading] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-
-  const audioUrl = call ? client.getCallAudioUrl(call.id) : '';
 
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(0);
+    setDuration(0);
+    setAudioError(null);
+    setReanalyzeError(null);
+    setAudioUrl(null);
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
-  }, [call?.id, isOpen]);
 
-  const togglePlay = () => {
-    if (!audioRef.current) return;
+    if (!call || !isOpen || !call.hasRecording) {
+      return;
+    }
+
+    let cancelled = false;
+    setAudioLoading(true);
+    client
+      .getSignedAudioUrl(call.id)
+      .then(res => {
+        if (!cancelled) {
+          setAudioUrl(res.audioUrl || null);
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setAudioError(err?.message || 'Recording audio is unavailable for this call.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAudioLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [call?.id, call?.hasRecording, isOpen, client]);
+
+  const togglePlay = async () => {
+    if (!audioRef.current || !audioUrl) return;
     if (isPlaying) {
       audioRef.current.pause();
       setIsPlaying(false);
-    } else {
-      audioRef.current.play().catch(err => console.log('Audio play error:', err));
+      return;
+    }
+    try {
+      setAudioError(null);
+      await audioRef.current.play();
       setIsPlaying(true);
+    } catch (err: any) {
+      setIsPlaying(false);
+      setAudioError(err?.message || 'Unable to play recording audio.');
     }
   };
 
@@ -106,11 +144,11 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
     }
   };
 
-  const [evoStatus, setEvoStatus] = useState<string | null>(null);
+  const [evoStatus, setEvoStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const sendWhatsAppViaEvolution = async (phone: string, name: string) => {
     try {
-      setEvoStatus('Dispatching via Evolution API...');
+      setEvoStatus({ ok: true, text: 'Dispatching via Evolution API...' });
       const res = await client.sendEvolutionMessage({
         phoneNumber: phone,
         messageText: '',
@@ -120,10 +158,10 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
           callerName: call?.employeeName || 'TeleTrack Agent'
         }
       });
-      setEvoStatus(`✓ Delivered via Evolution API! (ID: ${res.data.messageId.slice(0, 14)}...)`);
+      setEvoStatus({ ok: true, text: `Delivered via Evolution API (ID: ${String(res.data?.messageId || '').slice(0, 14)}...)` });
       setTimeout(() => setEvoStatus(null), 3000);
     } catch (e: any) {
-      setEvoStatus(`Failed: ${e.message}`);
+      setEvoStatus({ ok: false, text: `Failed: ${e.message || 'Unable to send WhatsApp message'}` });
     }
   };
 
@@ -138,11 +176,11 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
         }
       });
       if (res.whatsappUrl) {
-        window.open(res.whatsappUrl, '_blank');
+        window.open(res.whatsappUrl, '_blank', 'noopener,noreferrer');
       }
     } catch (e) {
       console.error('Failed to generate WhatsApp link:', e);
-      window.open(`https://wa.me/${phone.replace(/[^0-9]/g, '')}`, '_blank');
+      window.open(`https://wa.me/${phone.replace(/[^0-9]/g, '')}`, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -162,6 +200,7 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
   const handleReanalyze = async () => {
     if (!call) return;
     setReanalyzing(true);
+    setReanalyzeError(null);
     try {
       const res = await client.reanalyzeCall(call.id);
       if (res.aiAnalysis && onAnalysisUpdated) {
@@ -170,8 +209,9 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
           aiAnalysis: res.aiAnalysis
         });
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Re-analysis error:', err);
+      setReanalyzeError(err?.message || 'Re-analysis failed. Please try again.');
     } finally {
       setReanalyzing(false);
     }
@@ -261,20 +301,27 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
 
         {/* Audio Player Bar */}
         <div className="p-4 bg-slate-900 text-white shrink-0 shadow-inner">
-          <audio
-            ref={audioRef}
-            src={audioUrl}
-            onTimeUpdate={handleTimeUpdate}
-            onLoadedMetadata={handleTimeUpdate}
-            onEnded={() => setIsPlaying(false)}
-          />
+          {audioUrl && (
+            <audio
+              ref={audioRef}
+              src={audioUrl}
+              onTimeUpdate={handleTimeUpdate}
+              onLoadedMetadata={handleTimeUpdate}
+              onEnded={() => setIsPlaying(false)}
+              onError={() => {
+                setIsPlaying(false);
+                setAudioError('Recording file could not be loaded or is missing.');
+              }}
+            />
+          )}
 
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
             {/* Play controls */}
             <div className="flex items-center gap-3">
               <button
                 onClick={togglePlay}
-                className="h-10 w-10 rounded-full bg-blue-500 hover:bg-blue-600 text-white flex items-center justify-center transition shadow-lg shadow-blue-500/30 shrink-0"
+                disabled={!audioUrl || audioLoading}
+                className="h-10 w-10 rounded-full bg-blue-500 hover:bg-blue-600 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center transition shadow-lg shadow-blue-500/30 shrink-0"
               >
                 {isPlaying ? <Pause className="h-5 w-5" /> : <Play className="h-5 w-5 ml-0.5" />}
               </button>
@@ -322,16 +369,34 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
                 {isMuted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
               </button>
 
-              <a
-                href={audioUrl}
-                download={`call_${call.id}.wav`}
-                className="p-2 text-slate-400 hover:text-white transition rounded-lg hover:bg-slate-800"
-                title="Download Call Recording Audio"
-              >
-                <Download className="h-4 w-4" />
-              </a>
+              {audioUrl ? (
+                <a
+                  href={audioUrl}
+                  download={`call_${call.id}.wav`}
+                  className="p-2 text-slate-400 hover:text-white transition rounded-lg hover:bg-slate-800"
+                  title="Download Call Recording Audio"
+                >
+                  <Download className="h-4 w-4" />
+                </a>
+              ) : (
+                <span className="p-2 text-slate-600" title="No recording uploaded">
+                  <Download className="h-4 w-4" />
+                </span>
+              )}
             </div>
           </div>
+          {audioLoading && (
+            <p className="mt-2 text-[11px] text-slate-400">Requesting secure playback link...</p>
+          )}
+          {!call.hasRecording && !audioLoading && (
+            <p className="mt-2 text-[11px] text-slate-400">No audio recording is attached to this call event.</p>
+          )}
+          {audioError && (
+            <p className="mt-2 text-[11px] text-rose-300">{audioError}</p>
+          )}
+          {reanalyzeError && (
+            <p className="mt-2 text-[11px] text-rose-300">{reanalyzeError}</p>
+          )}
         </div>
 
         {/* Tab Navigation */}
@@ -525,8 +590,14 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
                   )}
 
                   {evoStatus && (
-                    <div className="p-2 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-bold text-emerald-800 text-center animate-in fade-in">
-                      {evoStatus}
+                    <div
+                      className={`p-2 rounded-xl text-xs font-bold text-center border ${
+                        evoStatus.ok
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                      }`}
+                    >
+                      {evoStatus.text}
                     </div>
                   )}
 
@@ -603,7 +674,7 @@ export const AiCallModal: React.FC<AiCallModalProps> = ({
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs">
                   <span className="text-slate-400 block font-semibold uppercase text-[10px]">SIM Carrier</span>
-                  <span className="font-bold text-slate-800 text-sm">{call.simCarrier || 'Jio 5G'}</span>
+                  <span className="font-bold text-slate-800 text-sm">{call.simCarrier || 'Default SIM'}</span>
                 </div>
                 <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 text-xs">
                   <span className="text-slate-400 block font-semibold uppercase text-[10px]">Compliance</span>

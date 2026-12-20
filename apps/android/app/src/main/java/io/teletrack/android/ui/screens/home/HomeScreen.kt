@@ -23,7 +23,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import android.content.ActivityNotFoundException
 import io.teletrack.android.data.local.QueuedCallEventEntity
 import io.teletrack.android.data.model.CallDirection
 import io.teletrack.android.data.remote.AssignedLeadDto
@@ -41,8 +44,9 @@ fun HomeScreen(
     onReEnroll: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    val tokenStorage = remember { TokenStorage(context) }
-    val repository = remember { CallRepository(context) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val tokenStorage = remember { TokenStorage(context.applicationContext) }
+    val repository = remember { CallRepository(context.applicationContext) }
     val coroutineScope = rememberCoroutineScope()
 
     val pendingCount by repository.observePendingCount().collectAsState(initial = 0)
@@ -64,11 +68,25 @@ fun HomeScreen(
 
     var hasCallLogPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(
+            androidx.core.content.ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.READ_CALL_LOG
             ) == PackageManager.PERMISSION_GRANTED
         )
+    }
+
+    // Refresh permission state when returning from system Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCallLogPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_CALL_LOG
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     var isSyncing by remember { mutableStateOf(false) }
@@ -100,14 +118,6 @@ fun HomeScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (!hasCallLogPermission) {
-            permissionLauncher.launch(requiredPermissions)
-        } else {
-            doFullSync(forceAll = true)
-        }
-    }
-
     fun refreshLeads() {
         isLoadingLeads = true
         coroutineScope.launch {
@@ -125,7 +135,7 @@ fun HomeScreen(
         if (!hasCallLogPermission) {
             permissionLauncher.launch(requiredPermissions)
         } else {
-            doFullSync()
+            doFullSync(forceAll = false)
         }
     }
 
@@ -363,7 +373,7 @@ fun HomeScreen(
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
-                        Divider(color = Color(0xFFF1F5F9))
+                        HorizontalDivider(color = Color(0xFFF1F5F9))
                         Spacer(modifier = Modifier.height(6.dp))
 
                         Text(
@@ -444,7 +454,7 @@ fun HomeScreen(
                     }
                 }
             } else {
-                items(assignedLeads) { lead ->
+                items(assignedLeads, key = { it.id }) { lead ->
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
@@ -480,10 +490,14 @@ fun HomeScreen(
                             // 1-Click Call Button: Opens Native Phone Dialer
                             Button(
                                 onClick = {
-                                    val dialIntent = Intent(Intent.ACTION_DIAL).apply {
-                                        data = Uri.parse("tel:${lead.phoneNumber}")
+                                    try {
+                                        val dialIntent = Intent(Intent.ACTION_DIAL).apply {
+                                            data = Uri.parse("tel:${Uri.encode(lead.phoneNumber)}")
+                                        }
+                                        context.startActivity(dialIntent)
+                                    } catch (_: ActivityNotFoundException) {
+                                        syncFeedbackMessage = "No phone dialer app available"
                                     }
-                                    context.startActivity(dialIntent)
                                 },
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981))
@@ -515,7 +529,7 @@ fun HomeScreen(
                     )
                 }
             } else {
-                items(recentEvents) { event ->
+                items(recentEvents, key = { it.id }) { event ->
                     CallEventRow(event)
                 }
             }

@@ -1,221 +1,112 @@
-# 📞 TeleTrack — Enterprise SIM Call Analytics, Desktop Productivity & AI Telecalling SaaS
+# TeleTrack — Multi-Tenant Call Analytics, Field Tracking & Desktop Productivity Platform
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Web%20%7C%20Android%20%7C%20Windows-blue)](https://teletrack.bhashaai.in)
-[![Cloud](https://img.shields.io/badge/Deployed%20on-Oracle%20Cloud%20%2B%20Coolify-orange)](https://ashokmallickone.bhashaai.in)
-[![WhatsApp](https://img.shields.io/badge/WhatsApp%20Gateway-Evolution%20API%20v2.3.7-brightgreen)](https://github.com/evolution-foundation/evolution-api)
+[![Platform](https://img.shields.io/badge/Platform-Web%20%7C%20Android%20%7C%20Windows%20%7C%20macOS%20%7C%20Linux-blue)](https://teletrack.bhashaai.in)
 
 > **GitHub Repository**: [https://github.com/ashokmallick1/teletrack](https://github.com/ashokmallick1/teletrack)  
-> **Production Web App**: [https://teletrack.bhashaai.in](https://teletrack.bhashaai.in)  
-> **Production API Server**: [https://teletrack-api.bhashaai.in](https://teletrack-api.bhashaai.in)  
-> **Coolify Platform Console**: [https://ashokmallickone.bhashaai.in](https://ashokmallickone.bhashaai.in)  
-> **Evolution WhatsApp Engine**: [https://github.com/evolution-foundation/evolution-api](https://github.com/evolution-foundation/evolution-api)
+> **Web Portal**: [https://teletrack.bhashaai.in](https://teletrack.bhashaai.in)  
+> **API Server**: [https://teletrack-api.bhashaai.in](https://teletrack-api.bhashaai.in)
 
 ---
 
-## 1. 📖 Product Description
+## 1. Product Description
 
-**TeleTrack** is a unified, enterprise-grade telecalling management, call analytics, and employee productivity platform. Designed for organizations with field agents, inside-sales teams, customer support representatives, and distributed workforces, TeleTrack bridges the gap between **SIM-based mobile calling**, **desktop workstation activity**, and **automated customer engagement**.
+**TeleTrack** is a multi-tenant telecalling analytics, field-force attendance/GPS tracking, and desktop productivity platform for inside-sales teams, field reps, and customer support organizations.
 
-### The Problem It Solves
-Traditional telecalling teams face multiple blind spots:
-1. **Untracked SIM Calls**: Most sales agents use native SIM cards on company or personal Android phones. Managers have zero visibility into actual call volumes, talk time, connection rates, or customer conversations.
-2. **Lack of Conversation Intelligence**: Without call recordings and transcription, customer sentiment, objection handling, and compliance breaches cannot be audited.
-3. **Disjointed Workstation Tracking**: Remote or in-office agents spend time across web browsers, ERPs, and spreadsheets, but managers cannot measure active vs. idle time or desktop application productivity.
-4. **Manual Follow-ups & CRM Friction**: Telecallers waste hours manually drafting WhatsApp messages or logging lead statuses.
+### Capabilities
 
-### The TeleTrack Solution
-TeleTrack continuously synchronizes call logs from native Android dialers, records conversations for automated AI quality audits, monitors workstation active/idle slots from a lightweight Windows desktop client, and integrates with WhatsApp via an embedded Evolution API gateway — all managed from a centralized multi-tenant web cloud.
+1. **Android Agent (`apps/android`)**
+   - Native SIM call-log telemetry via `CallLog.Calls` ContentProvider (authorized enterprise/sideload deployments) with manual call logging fallback.
+   - Local SQLite persistence (`AppDatabase`, schema v2) with offline queues for both call events and duty-bound GPS pings, synced via `WorkManager` using `x-device-api-key` authentication.
+   - **Duty-bound Field Tracking (TrackHR)**: Foreground location service (`FOREGROUND_SERVICE_TYPE_LOCATION`) runs strictly between user-initiated **Check-In** and **Check-Out**, with an in-app prominent disclosure prompt before requesting location permission.
+   - **No microphone/call audio recording**: `RECORD_AUDIO` and broad storage permissions are intentionally removed from the manifest.
+   - Encrypted token storage (`EncryptedSharedPreferences` + Android Keystore `MasterKey`), HTTPS-only release network security config, and release logging disabled.
 
----
+2. **Cross-Platform Desktop Agent (`apps/desktop`)**
+   - Electron agent supporting **Windows** (PowerShell Win32 foreground window & idle check), **macOS** (`osascript` + `ioreg`), and **Linux** (`xdotool`/`xprintidle` on X11, with Wayland limitations surfaced).
+   - Tracks 5-minute active/idle/application slots with offline disk queue persistence and OS-encrypted credential storage (`safeStorage`).
+   - Packaging configuration for Windows NSIS, macOS universal DMG, and Linux AppImage/deb is defined in `apps/desktop/electron-builder.yml`.
 
-## 2. 🎯 What TeleTrack Is Supposed To Do
+3. **Backend REST API (`services/api`)**
+   - Node.js + Express + TypeScript (`v1` namespace under `/api/v1`).
+   - Security hardening: `helmet`, allowlist CORS, rate limiting, HS256 JWTs with fail-fast secret enforcement in production, device-scoped API key hashes, SSRF protection on outbound webhook/Evolution URLs, HMAC-SHA256 webhook signatures, timing-safe Evolution webhook secret verification, CSV formula-injection escaping, and signed 5-minute playback tokens for uploaded call audio.
+   - **Persistence**: Uses `PostgresDatabase` (`services/api/src/db/postgres-database.ts`) automatically whenever `DATABASE_URL` is set (and `USE_MEMORY_DB !== 'true'`), matching migrations `001`–`004` in `database/migrations/`. Falls back to `MemoryDatabase` with atomic JSON file persistence (`DATA_DIR`/`DATABASE_JSON_PATH`) when `DATABASE_URL` is unset.
+   - **Optional AI Call Analysis**: Uses OpenAI Whisper (`whisper-1`) + `gpt-4o-mini` when `OPENAI_API_KEY` is configured and an audio file exists; otherwise returns a clearly labeled heuristic placeholder.
+   - **Optional WhatsApp Gateway (Evolution API)**: Per-tenant configuration driven by env vars or admin settings; no hardcoded keys or simulated delivery success.
 
-```mermaid
-flowchart TD
-    subgraph MobileDevice["📱 Android Mobile Agent"]
-        NativeDialer["Native Android Phone Dialer"] --> SIMCall["Incoming / Outgoing SIM Call"]
-        SIMCall --> CallRecorder["Audio Recorder (WAV/AAC)"]
-        SIMCall --> CallLogReader["CallLog ContentProvider"]
-        CallLogReader --> LocalRoomDB["Local SQLite (Room)"]
-        CallRecorder --> UploadQueue["WorkManager Upload Queue"]
-        LocalRoomDB --> WorkManagerSync["Encrypted HTTPS Sync Worker"]
-    end
-
-    subgraph Workstation["💻 Windows Desktop Agent"]
-        WinActivity["Active Window & Process Monitor"] --> IdleCheck["Mouse/Keyboard Idle Detection"]
-        IdleCheck --> SlotAggregator["5-Min Activity Aggregator"]
-        SlotAggregator --> DesktopSyncWorker["Desktop Background Sync"]
-    end
-
-    subgraph CloudServer["☁️ TeleTrack Cloud Platform (Coolify + OCI)"]
-        NginxProxy["Nginx Reverse Proxy (teletrack.bhashaai.in)"]
-        ApiServer["TeleTrack REST API (teletrack-api.bhashaai.in)"]
-        MemDB[("Database (5,158+ Persistent Call Records)")]
-        AiEngine["AI Audio Analyzer & Sentiment Engine"]
-        EvoGateway["Evolution WhatsApp Gateway (Baileys Engine)"]
-
-        NginxProxy --> ApiServer
-        ApiServer <--> MemDB
-        ApiServer <--> AiEngine
-        ApiServer <--> EvoGateway
-    end
-
-    subgraph AdminPortal["🖥️ Web Portal & CRM"]
-        WebDashboard["Analytics Dashboard & KPI Charts"]
-        CallTable["Call History & Audio Player"]
-        ProdDashboard["Desktop Productivity Timeline"]
-        UserMgmt["Employee Provisioning & Pairing QR"]
-        WhatsAppTab["WhatsApp Broadcast & Campaign Suite"]
-        TvArena["Sales Floor TV Arena Leaderboard"]
-    end
-
-    WorkManagerSync -->|"Encrypted REST Batch"| NginxProxy
-    UploadQueue -->|"Audio File Upload"| NginxProxy
-    DesktopSyncWorker -->|"Activity Slots"| NginxProxy
-    ApiServer --> AdminPortal
-```
-
-### Key Capabilities & Workflows
-
-#### 1. 📱 Native Android Telematics Agent (`apps/android`)
-- **Native SIM Telephony**: Agents make and receive calls using their phone's native SIM dialer (Samsung, Xiaomi, Vivo, etc.) without requiring VoIP, SIP trunks, or changing the dialing experience.
-- **Background Call Log Harvesting**: Captures timestamp, duration, direction (Inbound, Outbound, Missed, Rejected), and SIM slot index.
-- **Call Recording & Auto-Upload**: Captures call audio via authorized audio APIs and uploads the recording file in the background directly to the TeleTrack server.
-- **Offline Resiliency**: Employs Room SQLite database (`queued_call_events`) and Android `WorkManager` with exponential retry policies. Calls are queued offline and automatically synced once an internet connection is restored.
-- **Fleet Diagnostics**: Reports battery level, connectivity type (Wi-Fi/5G), app version, and sync health to alert managers if an agent turns off background permissions.
-
-#### 2. 💻 Windows Workstation Productivity Agent (`apps/desktop`)
-- **Active Application Tracking**: Records active window titles and executable names (e.g. Chrome, Excel, CRM, VS Code, Idle) in 5-minute telemetry slots.
-- **Idle Detection**: Uses native Win32 APIs (`GetLastInputInfo`) to track mouse/keyboard inactivity, separating focused work from away-from-keyboard time.
-- **Productivity Categorization**: Classifies application usage into Productive, Neutral, or Unproductive categories with daily score cards.
-- **Offline Slot Caching**: Stores activity slots locally if disconnected and syncs in batches to `/api/v1/desktop/activity`.
-
-#### 3. 🤖 AI Audio Analyzer & Sentiment Intelligence (`services/api`)
-- **Automated Audio Transcription**: Converts uploaded call recordings into timestamped text transcripts.
-- **Executive Summaries**: Produces a 3-bullet summary of every customer interaction.
-- **Sentiment & Objection Scoring**: Rates customer sentiment (`POSITIVE`, `NEUTRAL`, `NEGATIVE`) and telecaller professionalism (`1-100`).
-- **In-Browser Audio Player**: Managers can play recordings directly inside the web portal with interactive waveform seeking, playback speed control (1x, 1.5x, 2x), and transcript view.
-
-#### 4. 💬 WhatsApp Integration via Evolution API (`services/api` + OCI)
-- **WhatsApp Web Pairing**: Integrates with [Evolution API](https://github.com/evolution-foundation/evolution-api) (v2.3.7) to pair any corporate WhatsApp number via QR code.
-- **Instant Post-Call Follow-ups**: Telecallers can click a single button to dispatch WhatsApp messages, brochures, or payment links to dialed leads.
-- **Broadcast Calling Campaigns**: Bulk outreach campaigns with variable templating (`{{name}}`, `{{company}}`).
-- **Automated Webhooks**: Receives incoming message updates, delivery receipts, and connection state changes.
-
-#### 5. 📊 Centralized Multi-Tenant SaaS Web Portal (`apps/web`)
-- **KPI Dashboards**: Total calls, total connected hours, answer ratios, first-call resolution, and volume trends over time.
-- **Customer Privacy Masking**: Optional phone number masking (`+91 98**** 1234`) to protect sensitive customer leads.
-- **Employee & Multi-Device Provisioning**: Admins create users with custom user IDs, passwords, and roles (`ORG_OWNER`, `ORG_ADMIN`, `MANAGER`, `EMPLOYEE`). The portal generates:
-  - Android login credentials and instant pairing QR codes.
-  - Windows desktop sync tokens for instant one-click agent workstation setup.
-- **Full-Screen Sales Floor Arena (`/tv-leaderboard`)**: Real-time sales floor TV leaderboard displaying top telecallers, connected duration rankings, deals closed, and live celebration banners.
+4. **Web Portal (`apps/web`)**
+   - React 18 + TypeScript + Vite + Tailwind CSS + Recharts + Leaflet + `qrcode`.
+   - Route-level code splitting, `ErrorBoundary`, responsive mobile drawer, real QR code rendering, live map & route playback (with GPS mock/accuracy diagnostics and HTML-escaped popups), Power Dialer, Lead CRM, Reports, Settings (admin-gated), Downloads, and Sales Floor TV Leaderboard.
 
 ---
 
-## 3. 🏗️ Repository Architecture
+## 2. Repository Structure
 
-```
+```text
 teletrack/
 ├── apps/
-│   ├── web/                     # React 18 + Vite + Tailwind CSS + Recharts SaaS Portal
-│   ├── android/                 # Kotlin + Jetpack Compose + Room + WorkManager Native Agent
-│   └── desktop/                 # Electron / Node.js Windows Activity & Productivity Agent
+│   ├── web/            # React 18 + Vite + Tailwind SaaS Portal
+│   ├── android/        # Kotlin + Jetpack Compose + SQLite + WorkManager Agent
+│   └── desktop/        # Electron cross-platform Desktop Productivity Agent
 ├── services/
-│   └── api/                     # Node.js + Express REST API (v1) with memory/Postgres DB
+│   └── api/            # Node.js + Express REST API (/api/v1)
 ├── packages/
-│   ├── shared-types/            # Canonical TypeScript entity interfaces and DTOs
-│   └── api-client/              # Typed TypeScript HTTP SDK for all API endpoints
+│   ├── shared-types/   # Shared TypeScript interfaces and DTOs
+│   └── api-client/     # Typed HTTP SDK (@teletrack/api-client)
 ├── database/
-│   ├── migrations/              # PostgreSQL DDL migrations with Row Level Security (RLS)
-│   └── seed/                    # Demo seed data (5,158+ call records, devices, leads)
-├── docs/                        # Complete technical and compliance guides
-├── Dockerfile.api               # Optimized ARM64/AMD64 Dockerfile for backend API
-├── Dockerfile.web               # Nginx Alpine reverse-proxy Dockerfile for web frontend
-├── nginx.conf                   # Single-origin SPA routing & API reverse proxy configuration
-├── docker-compose.yml           # Local multi-container Docker Compose definition
-├── deploy-coolify-service.cjs   # Automated Coolify Service deployment script
-├── test-cloudflare-suite.cjs    # Playwright end-to-end Cloudflare verification suite
-└── README.md                    # Project documentation
+│   ├── migrations/     # 001_initial_schema, 002_missing_modules, 003_rls_hardening
+│   └── seed/           # Dev/demo-only SQL seed script
+├── docs/               # Architecture, DB, deployment, security, privacy, testing docs
+├── .github/workflows/  # CI pipeline (build, tests, Android debug, Gitleaks)
+├── Dockerfile.api      # Multi-stage non-root API image with healthcheck
+├── Dockerfile.web      # Nginx Alpine SPA + reverse proxy image
+├── nginx.conf          # Hardened Nginx headers & download MIME config
+└── docker-compose.yml  # Env-driven local Postgres + API stack
 ```
 
 ---
 
-## 4. 🚀 Quickstart & Local Development
+## 3. Quickstart & Local Development
 
-### 4.1 Install Monorepo Dependencies
+### Prerequisites
+- Node.js >= 22 (tested on Node 24) & npm >= 10
+- Java JDK 21 & Android SDK (only needed for Android builds)
+
+### Install & Build
 ```bash
 npm install
+npm run build --workspace=@teletrack/shared-types
+npm run build --workspace=@teletrack/api-client
+npm run build --workspace=@teletrack/api
+npm run build --workspace=@teletrack/web
+npm run build --workspace=@teletrack/desktop
 ```
 
-### 4.2 Build Packages & Applications
+### Run Locally
+Copy `.env.example` to `.env` and fill in your values (never commit `.env`), then:
 ```bash
-npm run build --workspaces --if-present
+# Terminal 1: Backend API
+npm run dev --workspace=@teletrack/api
+
+# Terminal 2: Web Portal
+npm run dev --workspace=@teletrack/web
 ```
 
-### 4.3 Run Services Locally
-```bash
-# Terminal 1: Run Backend API (Port 4000/4100)
-npm run dev --workspace=services/api
-
-# Terminal 2: Run Web Portal (Port 3000/3100)
-npm run dev --workspace=apps/web
-```
-
-#### Default Seed Credentials:
-| Account | Email | Password | Role |
-| :--- | :--- | :--- | :--- |
-| **Organization Owner** | `owner@acme.com` | `Password123!` | Full Admin / Owner |
-| **Sales Manager** | `manager@acme.com` | `Password123!` | Team Manager |
-| **Field Telecaller (Rahul)**| `rahul@acme.com` | `Password123!` | Employee / Telecaller |
-| **Super Admin** | `superadmin@teletrack.io` | `Password123!` | Universal Platform Admin |
+In non-production environments (or when `SEED_DEMO_DATA=true` on a fresh database), demo accounts are seeded using `SEED_DEMO_PASSWORD` (default dev password: `Password123!`). Production startup with an empty DB skips demo user seeding unless explicitly opted in.
 
 ---
 
-## 5. 🌐 Deployment on Oracle Cloud (OCI) & Coolify
-
-The application is deployed on Oracle Cloud Infrastructure ARM64 (`aarch64` / 4 OCPU / 24 GB RAM) managed by **Coolify**:
+## 4. Verification & Testing
 
 ```bash
-# Deploy / update service in Coolify
-node deploy-coolify-service.cjs
+# API tests (uses an isolated temporary DB file so local data is untouched)
+npm test --workspace=@teletrack/api
+
+# Web utility unit tests
+npm test --workspace=@teletrack/web
+
+# Android unit tests & debug APK
+cd apps/android
+./gradlew testDebugUnitTest assembleDebug
 ```
 
-The Coolify stack runs 5 unified containers:
-1. `teletrack-web`: Nginx reverse proxy serving the React SPA and routing `/api/`
-2. `teletrack-api`: Node.js backend with persistent database (5,158+ records)
-3. `teletrack-evolution-api`: Evolution API WhatsApp gateway (Baileys)
-4. `teletrack-evolution-db`: Dedicated PostgreSQL database for WhatsApp sessions
-5. `teletrack-tunnel`: Cloudflare tunnel exposing public subdomains
-
----
-
-## 6. 🧪 End-to-End Playwright Testing
-
-To verify all Cloudflare tunnel endpoints, authentication, dashboard charts, call records, WhatsApp settings, and binary downloads:
-
-```bash
-node test-cloudflare-suite.cjs
-```
-
----
-
-## 7. 📤 Pushing to Your GitHub Repository
-
-To link and push your local repository to GitHub:
-
-```bash
-# 1. Add your GitHub remote
-git remote add origin https://github.com/ashokmallick1/teletrack.git
-
-# 2. Stage all files
-git add .
-
-# 3. Commit changes
-git commit -m "feat: complete TeleTrack platform with Android, Desktop, AI and WhatsApp integration"
-
-# 4. Push to main branch
-git branch -M main
-git push -u origin main
-```
-*(Make sure the repository `teletrack` is created under your GitHub account `ashokmallick1` before pushing).*
+See [docs/deployment.md](docs/deployment.md), [docs/security.md](docs/security.md), and [docs/privacy.md](docs/privacy.md) for deployment, secret management, and compliance details.

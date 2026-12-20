@@ -20,6 +20,10 @@ export const SuperAdmin: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    if (!user?.isSuperAdmin) {
+      setLoading(false);
+      return;
+    }
     const loadAdminData = async () => {
       try {
         const [orgs, usg] = await Promise.all([
@@ -35,7 +39,7 @@ export const SuperAdmin: React.FC = () => {
       }
     };
     loadAdminData();
-  }, []);
+  }, [user?.isSuperAdmin, client]);
 
   if (!user?.isSuperAdmin) {
     return (

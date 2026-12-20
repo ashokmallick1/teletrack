@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import {
   Search,
@@ -19,7 +20,8 @@ import { DirectionBadge, OutcomeBadge } from '../components/Badge';
 import { AiCallModal } from '../components/AiCallModal';
 
 export const CallHistory: React.FC = () => {
-  const { client, activeOrg, activeMembership } = useAuth();
+  const { client, activeOrg, activeMembership, user } = useAuth();
+  const [searchParams] = useSearchParams();
   const [calls, setCalls] = useState<CallEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState(1);
@@ -27,11 +29,14 @@ export const CallHistory: React.FC = () => {
   const [totalCount, setTotalCount] = useState(0);
 
   // Filters
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState(() => searchParams.get('search') || '');
   const [direction, setDirection] = useState<string>('');
   const [outcome, setOutcome] = useState<string>('');
-  const [showMasked, setShowMasked] = useState(activeOrg?.maskPhoneNumbers ?? false);
   const [selectedCall, setSelectedCall] = useState<CallEvent | null>(null);
+  const canAdmin =
+    Boolean(user?.isSuperAdmin) ||
+    activeMembership?.role === 'ORG_OWNER' ||
+    activeMembership?.role === 'ORG_ADMIN';
 
   const formatDuration = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -63,8 +68,16 @@ export const CallHistory: React.FC = () => {
   };
 
   useEffect(() => {
+    const querySearch = searchParams.get('search') || '';
+    if (querySearch !== search) {
+      setSearch(querySearch);
+      setPage(1);
+    }
+  }, [searchParams]);
+
+  useEffect(() => {
     loadCalls();
-  }, [activeOrg, page, direction, outcome]);
+  }, [activeOrg, page, direction, outcome, searchParams]);
 
   const handleExportCsv = async () => {
     try {
@@ -74,7 +87,7 @@ export const CallHistory: React.FC = () => {
       if (outcome) params.outcome = outcome;
 
       const csvData = await client.exportCallEventsCsv(params);
-      const blob = new Blob([csvData], { type: 'text/csv' });
+      const blob = new Blob([csvData], { type: 'text/csv;charset=utf-8;' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -82,6 +95,7 @@ export const CallHistory: React.FC = () => {
       document.body.appendChild(a);
       a.click();
       a.remove();
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
     } catch (err) {
       console.error('Failed to export CSV:', err);
     }
@@ -104,23 +118,25 @@ export const CallHistory: React.FC = () => {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            onClick={async () => {
-              if (confirm('Clear initial demo/seed calls to keep only your real phone call logs?')) {
-                try {
-                  await client.clearDemoCalls();
-                  loadCalls();
-                } catch (e: any) {
-                  alert('Error clearing demo calls: ' + e.message);
+          {canAdmin && (
+            <button
+              onClick={async () => {
+                if (confirm('Clear initial demo/seed calls to keep only your real phone call logs?')) {
+                  try {
+                    await client.clearDemoCalls();
+                    loadCalls();
+                  } catch (e: any) {
+                    alert('Error clearing demo calls: ' + e.message);
+                  }
                 }
-              }
-            }}
-            className="flex items-center gap-1.5 px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-sm font-semibold text-red-700 hover:bg-red-100 shadow-sm transition"
-            title="Clear sample demo records"
-          >
-            <Trash2 className="h-4 w-4 text-red-500" />
-            <span>Clear Demo Data</span>
-          </button>
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-sm font-semibold text-red-700 hover:bg-red-100 shadow-sm transition"
+              title="Clear sample demo records"
+            >
+              <Trash2 className="h-4 w-4 text-red-500" />
+              <span>Clear Demo Data</span>
+            </button>
+          )}
           <button
             onClick={handleExportCsv}
             className="flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-200 rounded-lg text-sm font-semibold text-slate-700 hover:bg-slate-50 shadow-sm transition"
@@ -271,7 +287,7 @@ export const CallHistory: React.FC = () => {
               ))}
               {calls.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={9} className="px-6 py-12 text-center text-sm text-slate-400">
+                  <td colSpan={10} className="px-6 py-12 text-center text-sm text-slate-400">
                     No call logs matching the filter criteria
                   </td>
                 </tr>

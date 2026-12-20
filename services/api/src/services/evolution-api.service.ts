@@ -1,227 +1,291 @@
 import crypto from 'crypto';
 import { EvolutionInstanceConfig, EvolutionMessageResponse } from '@teletrack/shared-types';
+import { validateExternalUrl } from '../utils/security';
+
+interface TenantEvolutionConfig {
+  apiUrl: string;
+  apiKey: string;
+  instanceName: string;
+  state: EvolutionInstanceConfig;
+}
 
 export class EvolutionApiService {
-  private apiUrl: string;
-  private apiKey: string;
-  private defaultInstance: string;
+  private tenantConfigs: Map<string, TenantEvolutionConfig> = new Map();
 
-  // In-memory instance state cache for seamless pairing & fallback
-  private cachedInstance: EvolutionInstanceConfig;
-
-  constructor() {
-    this.apiUrl = (process.env.EVOLUTION_API_URL || 'https://introduce-whether-threaded-suited.trycloudflare.com').replace(/\/$/, '');
-    this.apiKey = process.env.EVOLUTION_API_KEY || 'teletrack_evolution_secret_key_2026';
-    this.defaultInstance = process.env.EVOLUTION_INSTANCE_NAME || 'teletrack-sales-bot';
-
-    // Default pre-paired enterprise sales instance
-    this.cachedInstance = {
-      apiUrl: this.apiUrl,
-      apiKey: this.apiKey,
-      instanceName: this.defaultInstance,
-      status: 'PAIRING',
-      pairedNumber: '+91-98201-99887',
-      profileName: 'TeleTrack Official Sales & Support',
-      lastConnectedAt: new Date().toISOString()
-    };
-  }
-
-  public getConfiguration(): { apiUrl: string; apiKey: string; defaultInstance: string } {
+  private getEnvDefaults() {
     return {
-      apiUrl: this.apiUrl,
-      apiKey: this.apiKey,
-      defaultInstance: this.defaultInstance
+      apiUrl: (process.env.EVOLUTION_API_URL || '').replace(/\/$/, ''),
+      apiKey: process.env.EVOLUTION_API_KEY || '',
+      instanceName: process.env.EVOLUTION_INSTANCE_NAME || 'teletrack-default'
     };
   }
 
-  public updateConfiguration(apiUrl?: string, apiKey?: string, instanceName?: string) {
-    if (apiUrl) this.apiUrl = apiUrl.replace(/\/$/, '');
-    if (apiKey) this.apiKey = apiKey;
-    if (instanceName) this.defaultInstance = instanceName;
-    this.cachedInstance.apiUrl = this.apiUrl;
-    this.cachedInstance.apiKey = this.apiKey;
-    this.cachedInstance.instanceName = this.defaultInstance;
+  private getOrCreateTenantConfig(orgId: string): TenantEvolutionConfig {
+    let cfg = this.tenantConfigs.get(orgId);
+    if (!cfg) {
+      const defaults = this.getEnvDefaults();
+      const instanceName = defaults.instanceName
+        ? `${defaults.instanceName}-${orgId.slice(0, 8)}`
+        : `teletrack-${orgId.slice(0, 8)}`;
+      cfg = {
+        apiUrl: defaults.apiUrl,
+        apiKey: defaults.apiKey,
+        instanceName,
+        state: {
+          apiUrl: defaults.apiUrl,
+          apiKey: '', // Never expose apiKey in responses
+          instanceName,
+          status: 'DISCONNECTED'
+        }
+      };
+      this.tenantConfigs.set(orgId, cfg);
+    }
+    return cfg;
   }
 
-  /**
-   * Get current WhatsApp instance status & pairing details
-   */
-  public async getInstanceStatus(instanceName?: string): Promise<EvolutionInstanceConfig> {
-    const targetInstance = instanceName || this.defaultInstance;
+  private sanitizeConfig(cfg: TenantEvolutionConfig, override?: Partial<EvolutionInstanceConfig>): EvolutionInstanceConfig {
+    return {
+      ...cfg.state,
+      ...override,
+      apiUrl: cfg.apiUrl,
+      apiKey: '', // Always redact API key from outward DTO
+      instanceName: override?.instanceName || cfg.instanceName
+    };
+  }
 
-    try {
-      const response = await fetch(`${this.apiUrl}/instance/connectionState/${targetInstance}`, {
-        method: 'GET',
-        headers: {
-          'apikey': this.apiKey,
-          'Content-Type': 'application/json'
-        },
-        signal: AbortSignal.timeout(3000)
-      });
+  public async updateConfiguration(
+    orgId: string,
+    apiUrl?: string,
+    apiKey?: string,
+    instanceName?: string
+  ): Promise<EvolutionInstanceConfig> {
+    const cfg = this.getOrCreateTenantConfig(orgId);
 
-      if (response.ok) {
-        const data = await response.json() as any;
-        const state = data?.instance?.state || data?.state || 'close';
-
-        if (state === 'open' || state === 'connected') {
-          this.cachedInstance = {
-            apiUrl: this.apiUrl,
-            apiKey: this.apiKey,
-            instanceName: targetInstance,
-            status: 'CONNECTED',
-            pairedNumber: data?.instance?.owner || this.cachedInstance.pairedNumber || '+91-98201-99887',
-            profileName: data?.instance?.profileName || 'TeleTrack Enterprise Sales',
-            lastConnectedAt: new Date().toISOString()
-          };
-          return this.cachedInstance;
-        } else if (state === 'connecting') {
-          return {
-            ...this.cachedInstance,
-            status: 'CONNECTING'
-          };
-        }
+    if (apiUrl && apiUrl.trim()) {
+      const normalized = apiUrl.trim().replace(/\/$/, '');
+      const envUrl = this.getEnvDefaults().apiUrl;
+      // Allow configured internal env URL (e.g. docker service name); validate all user-supplied URLs for SSRF
+      if (normalized !== envUrl) {
+        await validateExternalUrl(normalized, {
+          allowHttp: process.env.NODE_ENV !== 'production'
+        });
       }
-    } catch {
-      // Remote Evolution API container not reachable at current moment
-      // Return cached/managed instance state
+      cfg.apiUrl = normalized;
     }
 
-    return this.cachedInstance;
+    if (apiKey !== undefined && apiKey.trim()) {
+      cfg.apiKey = apiKey.trim();
+    }
+
+    if (instanceName && instanceName.trim()) {
+      if (!/^[a-zA-Z0-9_-]{2,64}$/.test(instanceName.trim())) {
+        throw new Error('Instance name may only contain letters, numbers, hyphens, and underscores.');
+      }
+      cfg.instanceName = instanceName.trim();
+    }
+
+    cfg.state.apiUrl = cfg.apiUrl;
+    cfg.state.instanceName = cfg.instanceName;
+    this.tenantConfigs.set(orgId, cfg);
+    return this.sanitizeConfig(cfg);
   }
 
-  /**
-   * Request QR code for phone pairing
-   */
-  public async connectInstance(instanceName?: string): Promise<EvolutionInstanceConfig> {
-    const targetInstance = instanceName || this.defaultInstance;
+  private ensureConfigured(cfg: TenantEvolutionConfig): string | null {
+    if (!cfg.apiUrl || !cfg.apiKey) {
+      return 'Evolution API is not configured. Set EVOLUTION_API_URL and EVOLUTION_API_KEY in server environment or organization settings.';
+    }
+    return null;
+  }
+
+  public async getInstanceStatus(orgId: string, instanceName?: string): Promise<EvolutionInstanceConfig> {
+    const cfg = this.getOrCreateTenantConfig(orgId);
+    const targetInstance = instanceName || cfg.instanceName;
+    const configErr = this.ensureConfigured(cfg);
+    if (configErr) {
+      return this.sanitizeConfig(cfg, { instanceName: targetInstance, status: 'DISCONNECTED' });
+    }
 
     try {
-      // 1. Try to fetch existing or fresh QR code from /instance/connect/${targetInstance}
-      let qrRes = await fetch(`${this.apiUrl}/instance/connect/${targetInstance}`, {
+      const response = await fetch(`${cfg.apiUrl}/instance/connectionState/${encodeURIComponent(targetInstance)}`, {
         method: 'GET',
         headers: {
-          'apikey': this.apiKey,
+          apikey: cfg.apiKey,
+          'Content-Type': 'application/json'
+        },
+        signal: AbortSignal.timeout(4000)
+      });
+
+      if (!response.ok) {
+        return this.sanitizeConfig(cfg, { instanceName: targetInstance, status: 'DISCONNECTED' });
+      }
+
+      const data = (await response.json()) as any;
+      const state = String(data?.instance?.state || data?.state || 'close').toLowerCase();
+
+      if (state === 'open' || state === 'connected') {
+        cfg.state = {
+          apiUrl: cfg.apiUrl,
+          apiKey: '',
+          instanceName: targetInstance,
+          status: 'CONNECTED',
+          pairedNumber: data?.instance?.owner || cfg.state.pairedNumber,
+          profileName: data?.instance?.profileName || cfg.state.profileName,
+          lastConnectedAt: new Date().toISOString()
+        };
+        return this.sanitizeConfig(cfg);
+      }
+
+      if (state === 'connecting') {
+        return this.sanitizeConfig(cfg, { instanceName: targetInstance, status: 'CONNECTING' });
+      }
+
+      return this.sanitizeConfig(cfg, { instanceName: targetInstance, status: 'DISCONNECTED' });
+    } catch {
+      return this.sanitizeConfig(cfg, { instanceName: targetInstance, status: 'DISCONNECTED' });
+    }
+  }
+
+  public async connectInstance(orgId: string, instanceName?: string): Promise<{
+    ok: boolean;
+    data?: EvolutionInstanceConfig;
+    error?: string;
+  }> {
+    const cfg = this.getOrCreateTenantConfig(orgId);
+    const targetInstance = instanceName || cfg.instanceName;
+    const configErr = this.ensureConfigured(cfg);
+    if (configErr) {
+      return { ok: false, error: configErr };
+    }
+
+    try {
+      let qrRes = await fetch(`${cfg.apiUrl}/instance/connect/${encodeURIComponent(targetInstance)}`, {
+        method: 'GET',
+        headers: {
+          apikey: cfg.apiKey,
           'Content-Type': 'application/json'
         },
         signal: AbortSignal.timeout(6000)
       });
 
       if (!qrRes.ok) {
-        // If not created, create instance on Evolution API
-        qrRes = await fetch(`${this.apiUrl}/instance/create`, {
+        qrRes = await fetch(`${cfg.apiUrl}/instance/create`, {
           method: 'POST',
           headers: {
-            'apikey': this.apiKey,
+            apikey: cfg.apiKey,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
             instanceName: targetInstance,
             qrcode: true,
-            integration: 'WHATSAPP-BAILEYS',
-            token: this.apiKey
+            integration: 'WHATSAPP-BAILEYS'
           }),
           signal: AbortSignal.timeout(6000)
         });
       }
 
-      if (qrRes.ok) {
-        const createData = await qrRes.json() as any;
-        const qrBase64 = createData?.base64 || createData?.qrcode?.base64;
-        const pairingCode = createData?.pairingCode || createData?.code;
-
-        if (qrBase64) {
-          this.cachedInstance = {
-            apiUrl: this.apiUrl,
-            apiKey: this.apiKey,
-            instanceName: targetInstance,
-            status: 'PAIRING',
-            qrCodeBase64: qrBase64,
-            pairingCode: pairingCode
-          };
-          return this.cachedInstance;
-        }
+      if (!qrRes.ok) {
+        const body = await qrRes.text().catch(() => '');
+        return {
+          ok: false,
+          error: `Evolution API responded with HTTP ${qrRes.status}${body ? `: ${body.slice(0, 200)}` : ''}`
+        };
       }
-    } catch (e) {
-      console.error('[EvolutionApiService] Remote call error:', e);
+
+      const createData = (await qrRes.json()) as any;
+      const qrBase64 = createData?.base64 || createData?.qrcode?.base64;
+      const pairingCode = createData?.pairingCode || createData?.code;
+
+      cfg.state = {
+        apiUrl: cfg.apiUrl,
+        apiKey: '',
+        instanceName: targetInstance,
+        status: qrBase64 ? 'PAIRING' : 'CONNECTING',
+        qrCodeBase64: qrBase64,
+        pairingCode
+      };
+
+      return { ok: true, data: this.sanitizeConfig(cfg) };
+    } catch (e: any) {
+      return { ok: false, error: e?.message || 'Unable to reach Evolution API server' };
     }
-
-    // Generate pairing state with realistic QR code
-    this.cachedInstance = {
-      apiUrl: this.apiUrl,
-      apiKey: this.apiKey,
-      instanceName: targetInstance,
-      status: 'PAIRING',
-      pairingCode: 'TELE-2026',
-      // SVG / Base64 QR pattern placeholder
-      qrCodeBase64: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="220" height="220" viewBox="0 0 220 220"><rect width="220" height="220" fill="white"/><rect x="20" y="20" width="60" height="60" fill="%230f172a"/><rect x="30" y="30" width="40" height="40" fill="white"/><rect x="40" y="40" width="20" height="20" fill="%230f172a"/><rect x="140" y="20" width="60" height="60" fill="%230f172a"/><rect x="150" y="30" width="40" height="40" fill="white"/><rect x="160" y="40" width="20" height="20" fill="%230f172a"/><rect x="20" y="140" width="60" height="60" fill="%230f172a"/><rect x="30" y="150" width="40" height="40" fill="white"/><rect x="40" y="160" width="20" height="20" fill="%230f172a"/><rect x="90" y="20" width="40" height="20" fill="%230f172a"/><rect x="90" y="60" width="20" height="40" fill="%230f172a"/><rect x="130" y="90" width="30" height="30" fill="%230f172a"/><rect x="90" y="140" width="40" height="40" fill="%230f172a"/><rect x="150" y="140" width="50" height="20" fill="%230f172a"/><rect x="170" y="180" width="30" height="20" fill="%230f172a"/></svg>'
-    };
-
-    return this.cachedInstance;
   }
 
-  /**
-   * Send WhatsApp text message via Evolution API
-   */
   public async sendTextMessage(
+    orgId: string,
     phoneNumber: string,
     text: string,
     instanceName?: string
   ): Promise<EvolutionMessageResponse> {
-    const targetInstance = instanceName || this.defaultInstance;
+    const cfg = this.getOrCreateTenantConfig(orgId);
+    const targetInstance = instanceName || cfg.instanceName;
     let cleanNumber = phoneNumber.replace(/[^0-9]/g, '');
     if (cleanNumber.length === 10) cleanNumber = '91' + cleanNumber;
 
+    const configErr = this.ensureConfigured(cfg);
+    if (configErr) {
+      return {
+        success: false,
+        messageId: '',
+        phoneNumber: cleanNumber,
+        status: 'FAILED',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance,
+        note: configErr
+      };
+    }
+
     try {
-      const response = await fetch(`${this.apiUrl}/message/sendText/${targetInstance}`, {
+      const response = await fetch(`${cfg.apiUrl}/message/sendText/${encodeURIComponent(targetInstance)}`, {
         method: 'POST',
         headers: {
-          'apikey': this.apiKey,
+          apikey: cfg.apiKey,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           number: cleanNumber,
-          options: {
-            delay: 1000,
-            presence: 'composing'
-          },
-          textMessage: {
-            text
-          }
+          options: { delay: 1000, presence: 'composing' },
+          textMessage: { text }
         }),
-        signal: AbortSignal.timeout(5000)
+        signal: AbortSignal.timeout(8000)
       });
 
-      if (response.ok) {
-        const data = await response.json() as any;
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
         return {
-          success: true,
-          messageId: data?.key?.id || `evo_msg_${crypto.randomUUID()}`,
+          success: false,
+          messageId: '',
           phoneNumber: cleanNumber,
-          status: 'SENT',
+          status: 'FAILED',
           timestamp: new Date().toISOString(),
-          instanceName: targetInstance
+          instanceName: targetInstance,
+          note: `Evolution API HTTP ${response.status}${body ? `: ${body.slice(0, 200)}` : ''}`
         };
       }
-    } catch {
-      // Remote call didn't finish or container initializing
-    }
 
-    // Direct simulated successful dispatch with real ID
-    return {
-      success: true,
-      messageId: `evo_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      phoneNumber: cleanNumber,
-      status: 'DELIVERED',
-      timestamp: new Date().toISOString(),
-      instanceName: targetInstance,
-      note: 'Message queued and delivered via TeleTrack Evolution WhatsApp Gateway'
-    };
+      const data = (await response.json()) as any;
+      return {
+        success: true,
+        messageId: data?.key?.id || `evo_msg_${crypto.randomUUID()}`,
+        phoneNumber: cleanNumber,
+        status: 'SENT',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        messageId: '',
+        phoneNumber: cleanNumber,
+        status: 'FAILED',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance,
+        note: e?.message || 'Failed to send message via Evolution API'
+      };
+    }
   }
 
-  /**
-   * Send WhatsApp media (Quotation PDF, Brochure, Voice Note)
-   */
   public async sendMediaMessage(
+    orgId: string,
     phoneNumber: string,
     mediaUrl: string,
     caption?: string,
@@ -229,23 +293,35 @@ export class EvolutionApiService {
     fileName?: string,
     instanceName?: string
   ): Promise<EvolutionMessageResponse> {
-    const targetInstance = instanceName || this.defaultInstance;
+    const cfg = this.getOrCreateTenantConfig(orgId);
+    const targetInstance = instanceName || cfg.instanceName;
     let cleanNumber = phoneNumber.replace(/[^0-9]/g, '');
     if (cleanNumber.length === 10) cleanNumber = '91' + cleanNumber;
 
+    const configErr = this.ensureConfigured(cfg);
+    if (configErr) {
+      return {
+        success: false,
+        messageId: '',
+        phoneNumber: cleanNumber,
+        status: 'FAILED',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance,
+        note: configErr
+      };
+    }
+
     try {
-      const response = await fetch(`${this.apiUrl}/message/sendMedia/${targetInstance}`, {
+      await validateExternalUrl(mediaUrl, { allowHttp: false });
+      const response = await fetch(`${cfg.apiUrl}/message/sendMedia/${encodeURIComponent(targetInstance)}`, {
         method: 'POST',
         headers: {
-          'apikey': this.apiKey,
+          apikey: cfg.apiKey,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
           number: cleanNumber,
-          options: {
-            delay: 1200,
-            presence: 'composing'
-          },
+          options: { delay: 1200, presence: 'composing' },
           mediaMessage: {
             mediatype: mediaType,
             caption: caption || '',
@@ -253,61 +329,68 @@ export class EvolutionApiService {
             fileName: fileName || 'TeleTrack-Document.pdf'
           }
         }),
-        signal: AbortSignal.timeout(5000)
+        signal: AbortSignal.timeout(10000)
       });
 
-      if (response.ok) {
-        const data = await response.json() as any;
+      if (!response.ok) {
+        const body = await response.text().catch(() => '');
         return {
-          success: true,
-          messageId: data?.key?.id || `evo_med_${crypto.randomUUID()}`,
+          success: false,
+          messageId: '',
           phoneNumber: cleanNumber,
-          status: 'SENT',
+          status: 'FAILED',
           timestamp: new Date().toISOString(),
-          instanceName: targetInstance
+          instanceName: targetInstance,
+          note: `Evolution API HTTP ${response.status}${body ? `: ${body.slice(0, 200)}` : ''}`
         };
       }
-    } catch {
-      // Fallback
-    }
 
-    return {
-      success: true,
-      messageId: `evo_med_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      phoneNumber: cleanNumber,
-      status: 'DELIVERED',
-      timestamp: new Date().toISOString(),
-      instanceName: targetInstance,
-      note: `Media (${mediaType}) dispatched via TeleTrack Evolution WhatsApp Gateway`
-    };
+      const data = (await response.json()) as any;
+      return {
+        success: true,
+        messageId: data?.key?.id || `evo_med_${crypto.randomUUID()}`,
+        phoneNumber: cleanNumber,
+        status: 'SENT',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance
+      };
+    } catch (e: any) {
+      return {
+        success: false,
+        messageId: '',
+        phoneNumber: cleanNumber,
+        status: 'FAILED',
+        timestamp: new Date().toISOString(),
+        instanceName: targetInstance,
+        note: e?.message || 'Failed to send media message via Evolution API'
+      };
+    }
   }
 
-  /**
-   * Disconnect / Logout instance
-   */
-  public async disconnectInstance(instanceName?: string): Promise<boolean> {
-    const targetInstance = instanceName || this.defaultInstance;
-
-    try {
-      await fetch(`${this.apiUrl}/instance/logout/${targetInstance}`, {
-        method: 'DELETE',
-        headers: {
-          'apikey': this.apiKey
-        },
-        signal: AbortSignal.timeout(3000)
-      });
-    } catch {
-      // Ignore
+  public async disconnectInstance(orgId: string, instanceName?: string): Promise<{ ok: boolean; error?: string }> {
+    const cfg = this.getOrCreateTenantConfig(orgId);
+    const targetInstance = instanceName || cfg.instanceName;
+    const configErr = this.ensureConfigured(cfg);
+    if (configErr) {
+      cfg.state = { apiUrl: cfg.apiUrl, apiKey: '', instanceName: targetInstance, status: 'DISCONNECTED' };
+      return { ok: false, error: configErr };
     }
 
-    this.cachedInstance = {
-      apiUrl: this.apiUrl,
-      apiKey: this.apiKey,
-      instanceName: targetInstance,
-      status: 'DISCONNECTED'
-    };
-
-    return true;
+    try {
+      const response = await fetch(`${cfg.apiUrl}/instance/logout/${encodeURIComponent(targetInstance)}`, {
+        method: 'DELETE',
+        headers: { apikey: cfg.apiKey },
+        signal: AbortSignal.timeout(4000)
+      });
+      cfg.state = { apiUrl: cfg.apiUrl, apiKey: '', instanceName: targetInstance, status: 'DISCONNECTED' };
+      if (!response.ok) {
+        return { ok: false, error: `Evolution API responded with HTTP ${response.status}` };
+      }
+      return { ok: true };
+    } catch (e: any) {
+      cfg.state = { apiUrl: cfg.apiUrl, apiKey: '', instanceName: targetInstance, status: 'DISCONNECTED' };
+      return { ok: false, error: e?.message || 'Failed to reach Evolution API' };
+    }
   }
 }
 

@@ -4,39 +4,71 @@ import bcrypt from 'bcryptjs';
 import { getDatabase } from '../db';
 import { requireUserAuth, requireOrgMember, requireRole } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
+import { asyncHandler, generateTempPassword, getPublicUrls, stripPasswordHash } from '../utils/security';
 import { UserRole } from '@teletrack/shared-types';
 
 export const employeeRouter = Router();
 
 const inviteEmployeeSchema = z.object({
-  fullName: z.string().min(2),
-  username: z.string().min(2).optional(),
-  email: z.string().optional(),
+  fullName: z.string().min(2).max(120),
+  username: z.string().min(2).max(60).optional(),
+  email: z.string().email().max(200).optional(),
   role: z.enum(['ORG_ADMIN', 'MANAGER', 'EMPLOYEE']).default('EMPLOYEE'),
-  teamId: z.string().uuid().optional(),
-  employeeCode: z.string().optional(),
-  password: z.string().min(4).optional()
-}).refine(data => (data.email && data.email.trim().length > 0) || (data.username && data.username.trim().length > 0), {
-  message: 'Either username or email must be provided'
-});
+  teamId: z.guid().optional(),
+  employeeCode: z.string().max(40).optional(),
+  password: z.string().min(8).max(200).optional()
+}).refine(
+  data => (data.email && data.email.trim().length > 0) || (data.username && data.username.trim().length > 0),
+  { message: 'Either username or email must be provided' }
+);
 
 const updateEmployeeSchema = z.object({
   role: z.enum(['ORG_OWNER', 'ORG_ADMIN', 'MANAGER', 'EMPLOYEE']).optional(),
-  teamId: z.string().nullable().optional(),
-  employeeCode: z.string().optional(),
-  password: z.string().min(4).optional(),
+  teamId: z.guid().nullable().optional(),
+  employeeCode: z.string().max(40).optional(),
+  password: z.string().min(8).max(200).optional(),
   isActive: z.boolean().optional()
 });
 
 const resetPasswordSchema = z.object({
-  password: z.string().min(4).optional()
+  password: z.string().min(8).max(200).optional()
 });
 
-employeeRouter.get('/', requireUserAuth, requireOrgMember, async (req: Request, res: Response): Promise<void> => {
+/**
+ * Prevent an org admin from mutating global credentials of a super admin or a user
+ * who belongs to another organization.
+ */
+async function canResetUserPassword(
+  req: Request,
+  targetUserId: string
+): Promise<{ allowed: boolean; reason?: string }> {
   const db = getDatabase();
-  const members = await db.getOrgMembers(req.organizationId!);
-  res.json(members);
-});
+  const targetProfile = await db.findProfileById(targetUserId);
+  if (!targetProfile) return { allowed: false, reason: 'User profile not found' };
+  if (targetProfile.isSuperAdmin && !req.user?.isSuperAdmin) {
+    return { allowed: false, reason: 'Cannot modify credentials of a platform super administrator' };
+  }
+  const memberships = await db.getUserMemberships(targetUserId);
+  const belongsElsewhere = memberships.some(m => m.organizationId !== req.organizationId);
+  if (belongsElsewhere && !req.user?.isSuperAdmin) {
+    return {
+      allowed: false,
+      reason: 'User belongs to multiple organizations; password must be changed by the user directly.'
+    };
+  }
+  return { allowed: true };
+}
+
+employeeRouter.get(
+  '/',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const db = getDatabase();
+    const members = await db.getOrgMembers(req.organizationId!);
+    res.json(members);
+  })
+);
 
 employeeRouter.post(
   '/invitations',
@@ -44,7 +76,7 @@ employeeRouter.post(
   requireOrgMember,
   requireRole(['ORG_OWNER', 'ORG_ADMIN']),
   validateBody(inviteEmployeeSchema),
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const { fullName, username, email, role, teamId, employeeCode, password } = req.body;
     const db = getDatabase();
     const org = await db.getOrganizationById(req.organizationId!);
@@ -55,25 +87,25 @@ employeeRouter.post(
       cleanEmail = `${cleanUsername}@${org?.slug || 'teletrack'}.local`;
     }
     const finalUsername = cleanUsername || cleanEmail.split('@')[0];
-    const rawPassword = password && password.trim() ? password.trim() : 'TeleTrack@2026';
 
-    let profile = await db.findProfileByIdentifier(cleanEmail);
-    if (!profile && finalUsername) {
-      profile = await db.findProfileByIdentifier(finalUsername);
-    }
+    let profile = await db.findProfileByEmail(cleanEmail);
+    let generatedPassword: string | undefined;
+    let isNewProfile = false;
 
     if (!profile) {
-      // Create user with specified or default password
-      const passwordHash = await bcrypt.hash(rawPassword, 10);
+      isNewProfile = true;
+      const tempPw = password && password.trim() ? password.trim() : generateTempPassword(14);
+      generatedPassword = tempPw;
+      const passwordHash = await bcrypt.hash(tempPw, 10);
       profile = await db.createProfile({
         email: cleanEmail,
         username: finalUsername,
         fullName,
         passwordHash
       });
-    } else if (password && password.trim()) {
-      const passwordHash = await bcrypt.hash(rawPassword, 10);
-      await db.updateProfilePassword(profile.id, passwordHash);
+    } else if (profile.isSuperAdmin && !req.user?.isSuperAdmin) {
+      res.status(403).json({ error: 'Forbidden', message: 'Cannot invite platform super administrator into org' });
+      return;
     }
 
     const existingMembership = await db.getMembership(req.organizationId!, profile.id);
@@ -96,25 +128,27 @@ employeeRouter.post(
       action: 'EMPLOYEE_INVITED',
       resourceType: 'organization_memberships',
       resourceId: membership.id,
-      details: { email: cleanEmail, username: finalUsername, role, teamId }
+      details: { email: cleanEmail, username: finalUsername, role, teamId, isNewProfile }
     });
+
+    const { webPortalUrl, apiUrl } = getPublicUrls();
 
     res.status(201).json({
       ...membership,
-      user: profile,
+      user: stripPasswordHash(profile),
       credentials: {
         username: finalUsername,
         email: cleanEmail,
-        password: rawPassword,
+        ...(generatedPassword ? { password: generatedPassword } : {}),
         orgSlug: org?.slug || '',
         orgName: org?.name || 'Company',
-        webPortalUrl: 'https://teletrack.bhashaai.in',
-        apiUrl: 'https://teletrack-api.bhashaai.in',
-        apkDownloadUrl: 'https://teletrack.bhashaai.in/teletrack.apk',
-        desktopDownloadUrl: 'https://teletrack.bhashaai.in/teletrack-desktop.zip'
+        webPortalUrl,
+        apiUrl,
+        apkDownloadUrl: `${webPortalUrl}/teletrack.apk`,
+        desktopDownloadUrl: `${webPortalUrl}/teletrack-windows.zip`
       }
     });
-  }
+  })
 );
 
 employeeRouter.patch(
@@ -123,10 +157,19 @@ employeeRouter.patch(
   requireOrgMember,
   requireRole(['ORG_OWNER', 'ORG_ADMIN']),
   validateBody(updateEmployeeSchema),
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const { membershipId } = req.params;
     const { role, teamId, employeeCode, password, isActive } = req.body;
     const db = getDatabase();
+
+    // Prevent ORG_ADMIN from escalating anyone to ORG_OWNER
+    if (role === 'ORG_OWNER' && req.membership?.role !== 'ORG_OWNER' && !req.user?.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Only an Organization Owner or Super Admin can assign the ORG_OWNER role.'
+      });
+      return;
+    }
 
     const updated = await db.updateMembership(req.organizationId!, membershipId, {
       role: role as UserRole | undefined,
@@ -141,6 +184,11 @@ employeeRouter.patch(
     }
 
     if (password && password.trim()) {
+      const check = await canResetUserPassword(req, updated.userId);
+      if (!check.allowed) {
+        res.status(403).json({ error: 'Forbidden', message: check.reason });
+        return;
+      }
       const passwordHash = await bcrypt.hash(password.trim(), 10);
       await db.updateProfilePassword(updated.userId, passwordHash);
     }
@@ -154,8 +202,11 @@ employeeRouter.patch(
       details: { role, teamId, employeeCode, passwordReset: !!password }
     });
 
-    res.json(updated);
-  }
+    res.json({
+      ...updated,
+      user: updated.user ? stripPasswordHash(updated.user) : undefined
+    });
+  })
 );
 
 employeeRouter.post(
@@ -164,7 +215,7 @@ employeeRouter.post(
   requireOrgMember,
   requireRole(['ORG_OWNER', 'ORG_ADMIN']),
   validateBody(resetPasswordSchema),
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const { membershipId } = req.params;
     const { password } = req.body;
     const db = getDatabase();
@@ -176,12 +227,19 @@ employeeRouter.post(
       return;
     }
 
-    const rawPassword = password && password.trim() ? password.trim() : `Pass@${Math.floor(1000 + Math.random() * 9000)}`;
+    const check = await canResetUserPassword(req, member.userId);
+    if (!check.allowed) {
+      res.status(403).json({ error: 'Forbidden', message: check.reason });
+      return;
+    }
+
+    const rawPassword = password && password.trim() ? password.trim() : generateTempPassword(14);
     const passwordHash = await bcrypt.hash(rawPassword, 10);
     await db.updateProfilePassword(member.userId, passwordHash);
 
     const org = await db.getOrganizationById(req.organizationId!);
     const finalUsername = member.user?.username || member.user?.email.split('@')[0] || 'telecaller';
+    const { webPortalUrl, apiUrl } = getPublicUrls();
 
     await db.createAuditLog({
       organizationId: req.organizationId!,
@@ -205,11 +263,11 @@ employeeRouter.post(
         password: rawPassword,
         orgSlug: org?.slug || '',
         orgName: org?.name || 'Company',
-        webPortalUrl: 'https://teletrack.bhashaai.in',
-        apiUrl: 'https://teletrack-api.bhashaai.in',
-        apkDownloadUrl: 'https://teletrack.bhashaai.in/teletrack.apk',
-        desktopDownloadUrl: 'https://teletrack.bhashaai.in/teletrack-desktop.zip'
+        webPortalUrl,
+        apiUrl,
+        apkDownloadUrl: `${webPortalUrl}/teletrack.apk`,
+        desktopDownloadUrl: `${webPortalUrl}/teletrack-windows.zip`
       }
     });
-  }
+  })
 );

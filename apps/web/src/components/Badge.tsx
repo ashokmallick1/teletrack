@@ -95,6 +95,7 @@ export const SyncStatusBadge: React.FC<{ status: 'HEALTHY' | 'WARNING' | 'CRITIC
         </span>
       );
     case 'NEVER_SYNCED':
+    default:
       return (
         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-600">
           <span className="w-1.5 h-1.5 mr-1.5 rounded-full bg-slate-400"></span>
@@ -115,7 +116,7 @@ export const LeadStatusBadge: React.FC<{ status: LeadStatus }> = ({ status }) =>
   };
 
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${styles[status]}`}>
+    <span className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium border ${styles[status] || 'bg-slate-50 text-slate-700 border-slate-200'}`}>
       {status}
     </span>
   );

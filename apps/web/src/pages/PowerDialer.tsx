@@ -57,24 +57,37 @@ export const PowerDialer: React.FC = () => {
   // Timers
   const callTimerRef = useRef<any>(null);
   const wrapUpTimerRef = useRef<any>(null);
+  const connectSimTimerRef = useRef<any>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   useEffect(() => {
+    setCampaigns([]);
+    setSelectedCampaignId('');
+    setCurrentLeadIndex(0);
+    setErrorBanner(null);
     loadCampaigns();
     loadTemplates();
   }, [activeOrg?.id]);
 
+  useEffect(() => {
+    return () => {
+      if (connectSimTimerRef.current) clearTimeout(connectSimTimerRef.current);
+      if (callTimerRef.current) clearInterval(callTimerRef.current);
+      if (wrapUpTimerRef.current) clearInterval(wrapUpTimerRef.current);
+    };
+  }, []);
+
   const loadCampaigns = async () => {
     try {
       setLoading(true);
+      setErrorBanner(null);
       const res = await client.getCampaigns();
-      if (res.data && res.data.length > 0) {
-        setCampaigns(res.data);
-        if (!selectedCampaignId || !res.data.find(c => c.id === selectedCampaignId)) {
-          setSelectedCampaignId(res.data[0].id);
-        }
-      }
-    } catch (err) {
+      const list = res.data || [];
+      setCampaigns(list);
+      setSelectedCampaignId(prev => (prev && list.find(c => c.id === prev) ? prev : list[0]?.id || ''));
+    } catch (err: any) {
       console.error('Failed to load campaigns:', err);
+      setErrorBanner(err?.message || 'Failed to load calling campaigns.');
     } finally {
       setLoading(false);
     }
@@ -113,22 +126,22 @@ export const PowerDialer: React.FC = () => {
   useEffect(() => {
     if (callState === 'WRAP_UP' && !wrapUpPaused) {
       wrapUpTimerRef.current = setInterval(() => {
-        setWrapUpSeconds(prev => {
-          if (prev <= 1) {
-            clearInterval(wrapUpTimerRef.current);
-            handleSaveAndNext();
-            return 0;
-          }
-          return prev - 1;
-        });
+        setWrapUpSeconds(prev => Math.max(0, prev - 1));
       }, 1000);
-    } else {
-      if (wrapUpTimerRef.current) clearInterval(wrapUpTimerRef.current);
+    } else if (wrapUpTimerRef.current) {
+      clearInterval(wrapUpTimerRef.current);
     }
     return () => {
       if (wrapUpTimerRef.current) clearInterval(wrapUpTimerRef.current);
     };
-  }, [callState, wrapUpPaused, currentLeadIndex, selectedOutcome, leadNotes]);
+  }, [callState, wrapUpPaused]);
+
+  // Trigger advance outside the state updater (StrictMode-safe)
+  useEffect(() => {
+    if (callState === 'WRAP_UP' && !wrapUpPaused && wrapUpSeconds === 0) {
+      void handleSaveAndNext();
+    }
+  }, [callState, wrapUpPaused, wrapUpSeconds]);
 
   const startDialing = async (lead?: CampaignLead) => {
     const target = lead || currentLead;
@@ -138,17 +151,18 @@ export const PowerDialer: React.FC = () => {
     setCallState('CALLING');
     setSelectedOutcome('CONNECTED');
     setLeadNotes('');
+    setErrorBanner(null);
 
     try {
       await client.dialCampaignLead(currentCampaign.id, target.id);
-      // Trigger native browser / phone dialer
       window.location.href = `tel:${target.phoneNumber}`;
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to record dial attempt:', e);
+      setErrorBanner(e?.message || 'Could not record dial attempt.');
     }
 
-    // Auto transition to CONNECTED after 3 seconds for realistic simulation
-    setTimeout(() => {
+    if (connectSimTimerRef.current) clearTimeout(connectSimTimerRef.current);
+    connectSimTimerRef.current = setTimeout(() => {
       setCallState(prev => (prev === 'CALLING' ? 'CONNECTED' : prev));
     }, 3000);
   };
@@ -207,12 +221,12 @@ export const PowerDialer: React.FC = () => {
     setLeadNotes('');
   };
 
-  const [evoDispatchStatus, setEvoDispatchStatus] = useState<string | null>(null);
+  const [evoDispatchStatus, setEvoDispatchStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const sendWhatsAppViaEvolution = async (templateId: string) => {
     if (!currentLead) return;
     try {
-      setEvoDispatchStatus('Dispatching via Evolution API...');
+      setEvoDispatchStatus({ ok: true, text: 'Dispatching via Evolution API...' });
       const res = await client.sendEvolutionMessage({
         phoneNumber: currentLead.phoneNumber,
         messageText: '',
@@ -223,13 +237,13 @@ export const PowerDialer: React.FC = () => {
           company: currentLead.company || 'TeleTrack'
         }
       });
-      setEvoDispatchStatus(`Delivered via Evolution API! (ID: ${res.data.messageId.slice(0, 14)}...)`);
+      setEvoDispatchStatus({ ok: true, text: `Delivered via Evolution API (ID: ${String(res.data?.messageId || '').slice(0, 14)}...)` });
       setTimeout(() => {
         setEvoDispatchStatus(null);
         setShowWhatsAppModal(false);
       }, 1800);
     } catch (e: any) {
-      setEvoDispatchStatus(`Failed: ${e.message}`);
+      setEvoDispatchStatus({ ok: false, text: `Failed: ${e.message || 'Dispatch failed'}` });
     }
   };
 
@@ -246,16 +260,20 @@ export const PowerDialer: React.FC = () => {
         }
       });
       if (res.whatsappUrl) {
-        window.open(res.whatsappUrl, '_blank');
+        window.open(res.whatsappUrl, '_blank', 'noopener,noreferrer');
       }
       setShowWhatsAppModal(false);
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to generate WhatsApp link:', e);
+      setEvoDispatchStatus({ ok: false, text: e?.message || 'Failed to generate WhatsApp link.' });
     }
   };
 
   const handleCreateCampaign = async () => {
-    if (!newCampaignName) return;
+    if (!newCampaignName.trim()) {
+      setErrorBanner('Please enter a campaign name.');
+      return;
+    }
 
     const parsedLeads: Array<{ name: string; phoneNumber: string; company?: string }> = [];
     const lines = newLeadsText.split('\n');
@@ -271,16 +289,15 @@ export const PowerDialer: React.FC = () => {
     }
 
     if (parsedLeads.length === 0) {
-      parsedLeads.push(
-        { name: 'Aditi Rao', phoneNumber: '+91-9812345678', company: 'Nova Tech' },
-        { name: 'Sanjay Gupta', phoneNumber: '+91-9876543219', company: 'Zenith Logistics' }
-      );
+      setErrorBanner('Add at least one lead in "Name, Phone, Company" format before creating a campaign.');
+      return;
     }
 
     try {
+      setErrorBanner(null);
       const res = await client.createCampaign({
-        name: newCampaignName,
-        description: newCampaignDesc,
+        name: newCampaignName.trim(),
+        description: newCampaignDesc.trim(),
         leads: parsedLeads
       });
       if (res.data) {
@@ -292,8 +309,9 @@ export const PowerDialer: React.FC = () => {
         setNewCampaignDesc('');
         setNewLeadsText('');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to create campaign:', e);
+      setErrorBanner(e?.message || 'Failed to create campaign.');
     }
   };
 
@@ -342,6 +360,12 @@ export const PowerDialer: React.FC = () => {
       </div>
 
       {/* Campaign Selector & Metrics Bar */}
+      {errorBanner && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl text-xs font-semibold text-rose-800 flex items-center justify-between gap-3">
+          <span>{errorBanner}</span>
+          <button onClick={() => setErrorBanner(null)} className="text-rose-500 hover:text-rose-700 font-bold">✕</button>
+        </div>
+      )}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         {/* Campaign Selection */}
         <div className="lg:col-span-1 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2">
@@ -470,14 +494,16 @@ export const PowerDialer: React.FC = () => {
                   <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
                     <button
                       onClick={() => startDialing()}
-                      className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white font-black text-sm rounded-2xl shadow-xl hover:shadow-emerald-500/25 transition flex items-center gap-2 transform active:scale-95"
+                      disabled={!currentLead || !currentCampaign}
+                      className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-black text-sm rounded-2xl shadow-xl hover:shadow-emerald-500/25 transition flex items-center gap-2 transform active:scale-95"
                     >
                       <PhoneCall className="h-5 w-5" />
-                      <span>Dial {currentLead?.phoneNumber}</span>
+                      <span>{currentLead ? `Dial ${currentLead.phoneNumber}` : 'No Lead Selected'}</span>
                     </button>
                     <button
                       onClick={() => setShowWhatsAppModal(true)}
-                      className="px-5 py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-2xl transition flex items-center gap-2"
+                      disabled={!currentLead}
+                      className="px-5 py-3.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 disabled:cursor-not-allowed text-slate-700 font-bold text-xs rounded-2xl transition flex items-center gap-2"
                     >
                       <MessageSquare className="h-4 w-4 text-emerald-600" />
                       <span>1-Click WhatsApp</span>
@@ -794,8 +820,14 @@ export const PowerDialer: React.FC = () => {
             </div>
 
             {evoDispatchStatus && (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs font-bold text-emerald-800 text-center animate-in fade-in">
-                {evoDispatchStatus}
+              <div
+                className={`p-3 rounded-xl text-xs font-bold text-center border ${
+                  evoDispatchStatus.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}
+              >
+                {evoDispatchStatus.text}
               </div>
             )}
 

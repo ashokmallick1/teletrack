@@ -9,16 +9,16 @@ VALUES
   ('11111111-1111-1111-1111-111111111103', 'Enterprise', 'ENTERPRISE', 200, 250, 365, 399.00, '["unlimited_analytics", "lead_management", "custom_reports", "role_hierarchy", "dedicated_support", "api_access"]'::jsonb)
 ON CONFLICT (code) DO NOTHING;
 
--- 2. Profiles (Password: 'Password123!' hashed with bcrypt or demo SHA/bcrypt)
--- Hash for 'Password123!' -> $2b$10$wT0l0hXvXq3z9Zk9P3pDguCq2Yk3Qo5xGq2J1F7K9xXq3z9Zk9P3p (or placeholder evaluated by server)
+-- 2. Profiles (DEV/DEMO ONLY — DO NOT RUN IN PRODUCTION)
+-- Generates bcrypt hashes using pgcrypto matching Password123!
 INSERT INTO profiles (id, email, full_name, is_super_admin, password_hash)
 VALUES
-  ('22222222-2222-2222-2222-222222222200', 'superadmin@teletrack.io', 'Platform Super Admin', TRUE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'),
-  ('22222222-2222-2222-2222-222222222201', 'owner@acme.com', 'Rajesh Sharma (Owner)', FALSE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'),
-  ('22222222-2222-2222-2222-222222222202', 'manager@acme.com', 'Priya Patel (Sales Manager)', FALSE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'),
-  ('22222222-2222-2222-2222-222222222203', 'rahul@acme.com', 'Rahul Verma (Telecaller 1)', FALSE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'),
-  ('22222222-2222-2222-2222-222222222204', 'sneha@acme.com', 'Sneha Rao (Telecaller 2)', FALSE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy'),
-  ('22222222-2222-2222-2222-222222222205', 'owner@globalconnect.com', 'David Miller (Org B Owner)', FALSE, '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy')
+  ('22222222-2222-2222-2222-222222222200', 'superadmin@teletrack.io', 'Platform Super Admin', TRUE, crypt('Password123!', gen_salt('bf', 10))),
+  ('22222222-2222-2222-2222-222222222201', 'owner@acme.com', 'Rajesh Sharma (Owner)', FALSE, crypt('Password123!', gen_salt('bf', 10))),
+  ('22222222-2222-2222-2222-222222222202', 'manager@acme.com', 'Priya Patel (Sales Manager)', FALSE, crypt('Password123!', gen_salt('bf', 10))),
+  ('22222222-2222-2222-2222-222222222203', 'rahul@acme.com', 'Rahul Verma (Telecaller 1)', FALSE, crypt('Password123!', gen_salt('bf', 10))),
+  ('22222222-2222-2222-2222-222222222204', 'sneha@acme.com', 'Sneha Rao (Telecaller 2)', FALSE, crypt('Password123!', gen_salt('bf', 10))),
+  ('22222222-2222-2222-2222-222222222205', 'owner@globalconnect.com', 'David Miller (Org B Owner)', FALSE, crypt('Password123!', gen_salt('bf', 10)))
 ON CONFLICT (email) DO NOTHING;
 
 -- 3. Organizations

@@ -1,49 +1,51 @@
 import { Router, Request, Response } from 'express';
 import { getDatabase } from '../db';
-import { requireUserAuth, requireOrgMember } from '../middleware/auth';
+import { requireUserAuth, requireOrgMember, isElevatedRole } from '../middleware/auth';
+import { asyncHandler, parseOptionalDate } from '../utils/security';
 
 export const productivityRouter = Router();
 
-// GET /api/v1/productivity/overview - Combined Mobile SIM + Desktop work analytics
+productivityRouter.use(requireUserAuth, requireOrgMember);
+
 productivityRouter.get(
   '/overview',
-  requireUserAuth,
-  requireOrgMember,
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const db = getDatabase();
     const { startDate, endDate, teamId } = req.query;
 
-    const start = startDate ? new Date(startDate as string) : undefined;
-    const end = endDate ? new Date(endDate as string) : undefined;
-
     const overview = await db.getProductivityOverview(
       req.organizationId!,
-      start,
-      end,
-      teamId as string | undefined
+      parseOptionalDate(startDate),
+      parseOptionalDate(endDate),
+      typeof teamId === 'string' ? teamId : undefined
     );
 
+    if (!isElevatedRole(req)) {
+      const own = overview.employees.filter(e => e.employeeId === req.membership?.id);
+      res.json({ ...overview, employees: own });
+      return;
+    }
+
     res.json(overview);
-  }
+  })
 );
 
-// GET /api/v1/productivity/employee/:employeeId - Single telecaller in-depth timeline
 productivityRouter.get(
   '/employee/:employeeId',
-  requireUserAuth,
-  requireOrgMember,
-  async (req: Request, res: Response): Promise<void> => {
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    if (!isElevatedRole(req) && req.params.employeeId !== req.membership?.id) {
+      res.status(403).json({ error: 'Forbidden', message: 'You may only view your own productivity records' });
+      return;
+    }
+
     const db = getDatabase();
     const { startDate, endDate } = req.query;
-
-    const start = startDate ? new Date(startDate as string) : undefined;
-    const end = endDate ? new Date(endDate as string) : undefined;
 
     const summary = await db.getEmployeeProductivity(
       req.organizationId!,
       req.params.employeeId,
-      start,
-      end
+      parseOptionalDate(startDate),
+      parseOptionalDate(endDate)
     );
 
     if (!summary) {
@@ -52,5 +54,5 @@ productivityRouter.get(
     }
 
     res.json(summary);
-  }
+  })
 );

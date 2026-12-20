@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import bcrypt from 'bcryptjs';
 import {
   UserProfile,
   Organization,
@@ -82,11 +83,24 @@ export class MemoryDatabase implements IDatabase {
   public locationPings: LocationPing[] = [];
   public clientVisits: Map<string, ClientVisit> = new Map();
 
-  private persistPath: string = path.resolve(process.cwd(), 'data/database.json');
+  private persistPath: string = path.resolve(
+    process.env.DATABASE_JSON_PATH ||
+      (process.env.DATA_DIR
+        ? path.join(process.env.DATA_DIR, 'database.json')
+        : path.join(process.cwd(), 'data', 'database.json'))
+  );
 
-  constructor() {
+  constructor(customPersistPath?: string) {
+    if (customPersistPath) {
+      this.persistPath = path.resolve(customPersistPath);
+    }
     if (!this.loadFromDisk()) {
       this.seedDefaultData();
+      if (process.env.NODE_ENV !== 'production' || process.env.SEED_DEMO_DATA === 'true') {
+        this.ensurePillarDataSeeded();
+      } else {
+        console.warn('[MemoryDatabase] No database.json found in production. Set SEED_DEMO_DATA=true only for staging demos.');
+      }
       this.saveToDisk();
     }
   }
@@ -121,7 +135,9 @@ export class MemoryDatabase implements IDatabase {
         clientVisits: Array.from(this.clientVisits.entries())
       };
       fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
-      fs.writeFileSync(this.persistPath, JSON.stringify(data, null, 2), 'utf-8');
+      const tmpPath = `${this.persistPath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(data), 'utf-8');
+      fs.renameSync(tmpPath, this.persistPath);
     } catch (e) {
       console.error('[MemoryDatabase] Failed to persist data to disk:', e);
     }
@@ -166,7 +182,9 @@ export class MemoryDatabase implements IDatabase {
           }
         }
 
-        this.ensurePillarDataSeeded();
+        if (process.env.NODE_ENV !== 'production' && process.env.SEED_DEMO_DATA !== 'false') {
+          this.ensurePillarDataSeeded();
+        }
 
         console.log(`[MemoryDatabase] Loaded persistent state from disk (${this.callEvents.size} call events, ${this.devices.size} devices, ${this.callingCampaigns.size} campaigns)`);
         return true;
@@ -202,9 +220,12 @@ export class MemoryDatabase implements IDatabase {
     this.subscriptionPlans.set(starterPlan.id, starterPlan);
     this.subscriptionPlans.set(proPlan.id, proPlan);
 
-    // 2. Profiles (Password: Password123! hashed)
-    // bcrypt hash for Password123!
-    const defaultPasswordHash = '$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+    // 2. Profiles (seeded with real bcrypt hash; skipped in production unless SEED_DEMO_DATA=true)
+    if (process.env.NODE_ENV === 'production' && process.env.SEED_DEMO_DATA !== 'true') {
+      return;
+    }
+    const seedPassword = process.env.SEED_DEMO_PASSWORD || 'Password123!';
+    const defaultPasswordHash = bcrypt.hashSync(seedPassword, 10);
 
     const superAdmin: UserProfile & { passwordHash?: string } = {
       id: '22222222-2222-2222-2222-222222222200',
@@ -421,7 +442,7 @@ export class MemoryDatabase implements IDatabase {
 
     // Device API key for demo: 'dev_api_key_rahul_demo_12345678'
     const demoApiKeyHash = crypto.createHash('sha256').update('dev_api_key_rahul_demo_12345678').digest('hex');
-    this.deviceSessions.set('session_dev1', {
+    this.deviceSessions.set(demoApiKeyHash, {
       deviceId: dev1.id,
       apiKeyHash: demoApiKeyHash,
       expiresAt: new Date(Date.now() + 365 * 86400000)
@@ -798,7 +819,13 @@ export class MemoryDatabase implements IDatabase {
       if (m.userId === userId && m.isActive) {
         const org = this.organizations.get(m.organizationId);
         const team = m.teamId ? this.teams.get(m.teamId) : undefined;
-        list.push({ ...m, organization: org ? { ...org } : undefined, team });
+        const cleanUser = await this.findProfileById(m.userId);
+        list.push({
+          ...m,
+          user: cleanUser || undefined,
+          organization: org ? { ...org } : undefined,
+          team
+        });
       }
     }
     return list;
@@ -811,18 +838,9 @@ export class MemoryDatabase implements IDatabase {
   async getOrganizationBySlug(slug: string): Promise<Organization | null> {
     const q = slug.toLowerCase().trim();
     if (!q) return null;
+    // Exact slug or ID match only (no prefix matching to prevent tenant discovery/hijack)
     for (const o of this.organizations.values()) {
-      if (
-        o.slug.toLowerCase() === q ||
-        o.id.toLowerCase() === q ||
-        o.name.toLowerCase() === q
-      ) {
-        return { ...o };
-      }
-    }
-    // Fallback prefix match on slug (e.g. "acme" or "beta-logistics" matching "beta-logistics-pvt-ltd-4240")
-    for (const o of this.organizations.values()) {
-      if (o.slug.toLowerCase().startsWith(q) || o.id.toLowerCase().startsWith(q)) {
+      if (o.slug.toLowerCase() === q || o.id.toLowerCase() === q) {
         return { ...o };
       }
     }
@@ -851,7 +869,16 @@ export class MemoryDatabase implements IDatabase {
   async updateOrganization(orgId: string, data: Partial<Organization>): Promise<Organization> {
     const org = this.organizations.get(orgId);
     if (!org) throw new Error('Organization not found');
-    const updated = { ...org, ...data, updatedAt: new Date().toISOString() };
+    const updated: Organization = {
+      ...org,
+      ...(data.name !== undefined ? { name: data.name } : {}),
+      ...(data.logoUrl !== undefined ? { logoUrl: data.logoUrl } : {}),
+      ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
+      ...(data.retentionDays !== undefined ? { retentionDays: data.retentionDays } : {}),
+      ...(data.maskPhoneNumbers !== undefined ? { maskPhoneNumbers: data.maskPhoneNumbers } : {}),
+      ...(data.maxDevices !== undefined ? { maxDevices: data.maxDevices } : {}),
+      updatedAt: new Date().toISOString()
+    };
     this.organizations.set(orgId, updated);
     this.saveToDisk();
     return { ...updated };
@@ -1080,6 +1107,14 @@ export class MemoryDatabase implements IDatabase {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now
     };
+    // Revoke any previous sessions on re-enrollment to prevent orphaned access
+    if (existing) {
+      for (const s of this.deviceSessions.values()) {
+        if (s.deviceId === existing.id && !s.revokedAt) {
+          s.revokedAt = new Date();
+        }
+      }
+    }
     this.devices.set(id, device);
     this.saveToDisk();
     return { ...device };
@@ -1166,6 +1201,7 @@ export class MemoryDatabase implements IDatabase {
       errorMessage: batch.errorMessage
     };
     this.syncBatches.set(sb.id, sb);
+    this.saveToDisk();
     return { ...sb };
   }
 
@@ -1336,6 +1372,13 @@ export class MemoryDatabase implements IDatabase {
   async getCallEventById(orgId: string, eventId: string): Promise<CallEvent | null> {
     const evt = this.callEvents.get(eventId);
     if (!evt || evt.organizationId !== orgId) return null;
+    const org = this.organizations.get(orgId);
+    if (org?.maskPhoneNumbers) {
+      const digits = evt.rawPhoneNumber.replace(/\D/g, '');
+      const last4 = digits.slice(-4);
+      const masked = digits.length > 4 ? `${'*'.repeat(Math.min(6, digits.length - 4))}${last4}` : '****';
+      return { ...evt, displayPhoneNumber: masked, rawPhoneNumber: masked };
+    }
     return { ...evt };
   }
 
@@ -1350,9 +1393,9 @@ export class MemoryDatabase implements IDatabase {
 
     evt.hasRecording = true;
     evt.recordingUrl = data.recordingUrl;
-    if (data.durationSeconds) evt.recordingDurationSeconds = data.durationSeconds;
-    if (data.fileSize) evt.recordingFileSize = data.fileSize;
-    if (data.aiAnalysis) evt.aiAnalysis = data.aiAnalysis;
+    if (data.durationSeconds !== undefined) evt.recordingDurationSeconds = data.durationSeconds;
+    if (data.fileSize !== undefined) evt.recordingFileSize = data.fileSize;
+    if (data.aiAnalysis !== undefined) evt.aiAnalysis = data.aiAnalysis;
 
     this.callEvents.set(callId, evt);
     this.saveToDisk();
@@ -1377,9 +1420,12 @@ export class MemoryDatabase implements IDatabase {
         deleted++;
       }
     }
-    // Also remove seeded demo devices so only enrolled devices remain
+    // Also remove seeded demo devices and revoke their active sessions
     for (const [id, d] of this.devices.entries()) {
       if (d.organizationId === orgId && (d.deviceIdentifier.startsWith('device-android-rahul') || d.deviceIdentifier.startsWith('device-android-sneha'))) {
+        for (const s of this.deviceSessions.values()) {
+          if (s.deviceId === id && !s.revokedAt) s.revokedAt = new Date();
+        }
         this.devices.delete(id);
       }
     }
@@ -1621,8 +1667,12 @@ export class MemoryDatabase implements IDatabase {
     // Unattended Calls: Pre-calculate latest contact timestamp per phone number
     const allOrgCalls = Array.from(this.callEvents.values()).filter(c => c.organizationId === orgId);
     const latestContactByPhone = new Map<string, number>();
+    const org = this.organizations.get(orgId);
+    const shouldMask = Boolean(org?.maskPhoneNumbers);
     for (const c of allOrgCalls) {
-      const isContact = c.direction === 'OUTGOING' || (c.direction === 'INCOMING' && c.outcome === 'ANSWERED');
+      const isContact =
+        (c.direction === 'OUTGOING' && c.outcome === 'ANSWERED') ||
+        (c.direction === 'INCOMING' && c.outcome === 'ANSWERED');
       if (isContact) {
         const t = new Date(c.startedAt).getTime();
         const prev = latestContactByPhone.get(c.rawPhoneNumber) || 0;
@@ -1649,8 +1699,12 @@ export class MemoryDatabase implements IDatabase {
         const timeElapsed = daysAgo > 0 ? `${daysAgo}d ago` : hoursAgo > 0 ? `${hoursAgo}h ago` : 'Just now';
 
         if (!existing || new Date(c.startedAt) > new Date(existing.missedAt)) {
+          const rawDigits = c.rawPhoneNumber.replace(/\D/g, '');
+          const phoneOut = shouldMask && rawDigits.length > 4
+            ? `${'*'.repeat(Math.min(6, rawDigits.length - 4))}${rawDigits.slice(-4)}`
+            : c.displayPhoneNumber;
           unattendedMap.set(c.rawPhoneNumber, {
-            phoneNumber: c.displayPhoneNumber,
+            phoneNumber: phoneOut,
             leadName: c.leadName,
             leadId: c.leadId,
             missedAt: c.startedAt,
@@ -2002,10 +2056,12 @@ export class MemoryDatabase implements IDatabase {
 
   async findLeadByPhone(orgId: string, phone: string): Promise<Lead | null> {
     const clean = phone.replace(/[^0-9]/g, '');
+    if (clean.length < 7) return null;
+    const tail = clean.slice(-10);
     for (const l of this.leads.values()) {
       if (l.organizationId === orgId) {
         const leadClean = l.phoneNumber.replace(/[^0-9]/g, '');
-        if (leadClean.endsWith(clean) || clean.endsWith(leadClean)) {
+        if (leadClean.length >= 7 && (leadClean.slice(-10) === tail || leadClean === clean)) {
           return { ...l };
         }
       }
@@ -2019,14 +2075,16 @@ export class MemoryDatabase implements IDatabase {
     let assignedEmployee: { id: string; fullName: string; email: string } | undefined;
     if (data.assignedEmployeeId) {
       const m = this.memberships.get(data.assignedEmployeeId);
-      const u = m ? this.profiles.get(m.userId) : undefined;
-      if (m && u) assignedEmployee = { id: m.id, fullName: u.fullName, email: u.email };
+      if (m && m.organizationId === data.organizationId) {
+        const u = this.profiles.get(m.userId);
+        if (u) assignedEmployee = { id: m.id, fullName: u.fullName, email: u.email };
+      }
     }
 
     const lead: Lead = {
       id,
       organizationId: data.organizationId,
-      assignedEmployeeId: data.assignedEmployeeId,
+      assignedEmployeeId: assignedEmployee ? data.assignedEmployeeId : undefined,
       name: data.name,
       phoneNumber: data.phoneNumber,
       email: data.email,
@@ -2043,6 +2101,7 @@ export class MemoryDatabase implements IDatabase {
       updatedAt: now
     };
     this.leads.set(id, lead);
+    this.saveToDisk();
     return { ...lead };
   }
 
@@ -2050,22 +2109,37 @@ export class MemoryDatabase implements IDatabase {
     const lead = this.leads.get(leadId);
     if (!lead || lead.organizationId !== orgId) throw new Error('Lead not found');
 
+    let nextAssigneeId = lead.assignedEmployeeId;
+    let nextAssignee = lead.assignedEmployee;
     if (data.assignedEmployeeId !== undefined && data.assignedEmployeeId !== lead.assignedEmployeeId) {
       if (data.assignedEmployeeId) {
         const m = this.memberships.get(data.assignedEmployeeId);
-        const u = m ? this.profiles.get(m.userId) : undefined;
-        if (m && u) lead.assignedEmployee = { id: m.id, fullName: u.fullName, email: u.email };
+        if (m && m.organizationId === orgId) {
+          const u = this.profiles.get(m.userId);
+          nextAssigneeId = m.id;
+          nextAssignee = u ? { id: m.id, fullName: u.fullName, email: u.email } : undefined;
+        }
       } else {
-        lead.assignedEmployee = undefined;
+        nextAssigneeId = undefined;
+        nextAssignee = undefined;
       }
     }
 
     const updated: Lead = {
       ...lead,
-      ...data,
+      ...(data.name !== undefined ? { name: data.name } : {}),
+      ...(data.phoneNumber !== undefined ? { phoneNumber: data.phoneNumber } : {}),
+      ...(data.email !== undefined ? { email: data.email } : {}),
+      ...(data.company !== undefined ? { company: data.company } : {}),
+      ...(data.status !== undefined ? { status: data.status } : {}),
+      ...(data.source !== undefined ? { source: data.source } : {}),
+      ...(data.followUpAt !== undefined ? { followUpAt: data.followUpAt } : {}),
+      assignedEmployeeId: nextAssigneeId,
+      assignedEmployee: nextAssignee,
       updatedAt: new Date().toISOString()
     };
     this.leads.set(leadId, updated);
+    this.saveToDisk();
     return { ...updated };
   }
 
@@ -2087,13 +2161,13 @@ export class MemoryDatabase implements IDatabase {
     this.leadNotes.set(id, note);
     lead.notesCount = (lead.notesCount || 0) + 1;
     lead.updatedAt = new Date().toISOString();
-
+    this.saveToDisk();
     return { ...note };
   }
 
-  async getLeadNotes(leadId: string): Promise<LeadNote[]> {
+  async getLeadNotes(leadId: string, orgId?: string): Promise<LeadNote[]> {
     return Array.from(this.leadNotes.values())
-      .filter(n => n.leadId === leadId)
+      .filter(n => n.leadId === leadId && (!orgId || n.organizationId === orgId))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
   }
 
@@ -2101,6 +2175,63 @@ export class MemoryDatabase implements IDatabase {
     let items = Array.from(this.followUps.values()).filter(f => f.organizationId === orgId);
     if (employeeId) items = items.filter(f => f.assignedEmployeeId === employeeId);
     return items.sort((a, b) => new Date(a.scheduledAt).getTime() - new Date(b.scheduledAt).getTime());
+  }
+
+  async createFollowUp(data: {
+    organizationId: string;
+    leadId: string;
+    assignedEmployeeId: string;
+    title: string;
+    notes?: string;
+    scheduledAt: string;
+  }): Promise<FollowUpTask> {
+    const lead = this.leads.get(data.leadId);
+    const mem = this.memberships.get(data.assignedEmployeeId);
+    const prof = mem ? this.profiles.get(mem.userId) : undefined;
+    const task: FollowUpTask = {
+      id: crypto.randomUUID(),
+      leadId: data.leadId,
+      organizationId: data.organizationId,
+      assignedEmployeeId: data.assignedEmployeeId,
+      scheduledAt: data.scheduledAt,
+      title: data.title,
+      notes: data.notes,
+      isCompleted: false,
+      leadName: lead?.name,
+      leadPhone: lead?.phoneNumber,
+      assignedEmployeeName: prof?.fullName,
+      createdAt: new Date().toISOString()
+    };
+    this.followUps.set(task.id, task);
+    this.saveToDisk();
+    return { ...task };
+  }
+
+  async updateFollowUp(
+    orgId: string,
+    taskId: string,
+    data: { title?: string; notes?: string; scheduledAt?: string; isCompleted?: boolean }
+  ): Promise<FollowUpTask | null> {
+    const existing = this.followUps.get(taskId);
+    if (!existing || existing.organizationId !== orgId) return null;
+    const updated: FollowUpTask = {
+      ...existing,
+      ...(data.title !== undefined ? { title: data.title } : {}),
+      ...(data.notes !== undefined ? { notes: data.notes } : {}),
+      ...(data.scheduledAt !== undefined ? { scheduledAt: data.scheduledAt } : {}),
+      ...(data.isCompleted !== undefined ? { isCompleted: data.isCompleted } : {})
+    };
+    this.followUps.set(taskId, updated);
+    this.saveToDisk();
+    return { ...updated };
+  }
+
+  async deleteFollowUp(orgId: string, taskId: string): Promise<boolean> {
+    const existing = this.followUps.get(taskId);
+    if (!existing || existing.organizationId !== orgId) return false;
+    this.followUps.delete(taskId);
+    this.saveToDisk();
+    return true;
   }
 
   // Audit Logs
@@ -2127,6 +2258,10 @@ export class MemoryDatabase implements IDatabase {
       actorEmail: actor?.email,
       createdAt: new Date().toISOString()
     });
+    if (this.auditLogs.length > 10000) {
+      this.auditLogs.length = 10000;
+    }
+    this.saveToDisk();
   }
 
   async getAuditLogs(orgId: string, page = 1, pageSize = 20): Promise<PaginatedResult<AuditLog>> {
@@ -2140,8 +2275,8 @@ export class MemoryDatabase implements IDatabase {
   // Super Admin
   async getAllOrganizations(): Promise<any[]> {
     return Array.from(this.organizations.values()).map(o => {
-      const devCount = Array.from(this.devices.values()).filter(d => d.organizationId === o.id).length;
-      const memberCount = Array.from(this.memberships.values()).filter(m => m.organizationId === o.id).length;
+      const devCount = Array.from(this.devices.values()).filter(d => d.organizationId === o.id && d.status !== 'REVOKED').length;
+      const memberCount = Array.from(this.memberships.values()).filter(m => m.organizationId === o.id && m.isActive).length;
       const callCount = Array.from(this.callEvents.values()).filter(c => c.organizationId === o.id).length;
       return {
         ...o,
@@ -2171,7 +2306,7 @@ export class MemoryDatabase implements IDatabase {
       if (d.organizationId === orgId) {
         const member = this.memberships.get(d.employeeId);
         const user = member ? this.profiles.get(member.userId) : undefined;
-        // Determine live status: if contacted within 3 minutes, use currentStatus; else OFFLINE
+        // Determine live status: if contacted within 5 minutes, use currentStatus; else OFFLINE
         let liveStatus: WorkStatus = d.currentStatus || 'OFFLINE';
         if (d.lastContactAt) {
           const diffMinutes = (now - new Date(d.lastContactAt).getTime()) / 60000;
@@ -2224,6 +2359,9 @@ export class MemoryDatabase implements IDatabase {
     // Check if machine already enrolled for this employee
     for (const d of this.desktopDevices.values()) {
       if (d.organizationId === data.organizationId && d.employeeId === data.employeeId && d.hostname.toLowerCase() === data.hostname.toLowerCase()) {
+        for (const s of this.desktopSessions.values()) {
+          if (s.deviceId === d.id && !s.revokedAt) s.revokedAt = new Date();
+        }
         d.osName = data.osName;
         d.osVersion = data.osVersion;
         d.appVersion = data.appVersion;
@@ -2284,6 +2422,19 @@ export class MemoryDatabase implements IDatabase {
         role: member.role
       } : undefined
     };
+  }
+
+  async revokeDesktopDevice(deviceId: string): Promise<boolean> {
+    const d = this.desktopDevices.get(deviceId);
+    if (!d) return false;
+    d.status = 'REVOKED';
+    d.currentStatus = 'OFFLINE';
+    d.updatedAt = new Date().toISOString();
+    for (const s of this.desktopSessions.values()) {
+      if (s.deviceId === deviceId && !s.revokedAt) s.revokedAt = new Date();
+    }
+    this.saveToDisk();
+    return true;
   }
 
   async updateDesktopDeviceStatus(
@@ -2363,7 +2514,12 @@ export class MemoryDatabase implements IDatabase {
         BREAK_START: 'ON_BREAK',
         BREAK_END: 'WORKING'
       };
-      await this.updateDesktopDeviceStatus(data.deviceId, statusMap[data.type] || 'WORKING');
+      const dev = this.desktopDevices.get(data.deviceId);
+      if (dev) {
+        dev.currentStatus = statusMap[data.type] || 'WORKING';
+        dev.lastContactAt = new Date().toISOString();
+        dev.updatedAt = new Date().toISOString();
+      }
     }
     this.saveToDisk();
     return evt;
@@ -2460,8 +2616,26 @@ export class MemoryDatabase implements IDatabase {
       let productivityScore = 0;
       if (totalVolume > 0) {
         productivityScore = Math.min(100, Math.max(0, Math.round((productiveVolume / totalVolume) * 100)));
-      } else if (mobileCallsCount > 0) {
-        productivityScore = 75; // Active telecaller with call volume
+      }
+
+      // Compute real break duration from BREAK_START / BREAK_END clock events
+      const empClockEvents = this.desktopClockEvents
+        .filter(e => e.organizationId === orgId && e.employeeId === m.id)
+        .filter(e => {
+          const ts = new Date(e.timestamp).getTime();
+          return (!startDate || ts >= startDate.getTime()) && (!endDate || ts <= endDate.getTime());
+        })
+        .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+      let desktopBreakSeconds = 0;
+      let breakStartMs: number | null = null;
+      for (const evt of empClockEvents) {
+        if (evt.type === 'BREAK_START') {
+          breakStartMs = new Date(evt.timestamp).getTime();
+        } else if ((evt.type === 'BREAK_END' || evt.type === 'CLOCK_OUT') && breakStartMs !== null) {
+          const diff = Math.max(0, Math.round((new Date(evt.timestamp).getTime() - breakStartMs) / 1000));
+          desktopBreakSeconds += diff;
+          breakStartMs = null;
+        }
       }
 
       // Top Applications
@@ -2523,7 +2697,7 @@ export class MemoryDatabase implements IDatabase {
         mobileAnsweredCalls,
         desktopActiveSeconds,
         desktopIdleSeconds,
-        desktopBreakSeconds: 0,
+        desktopBreakSeconds,
         desktopProductiveSeconds,
         desktopUnproductiveSeconds,
         desktopNeutralSeconds,
@@ -2631,7 +2805,10 @@ export class MemoryDatabase implements IDatabase {
 
     const updated: CallingCampaign = {
       ...campaign,
-      ...data,
+      ...(data.name !== undefined ? { name: data.name } : {}),
+      ...(data.description !== undefined ? { description: data.description } : {}),
+      ...(data.assignedEmployeeIds !== undefined ? { assignedEmployeeIds: data.assignedEmployeeIds } : {}),
+      ...(data.status !== undefined ? { status: data.status } : {}),
       updatedAt: new Date().toISOString()
     };
 
@@ -2653,9 +2830,13 @@ export class MemoryDatabase implements IDatabase {
     const leadIndex = campaign.leads.findIndex(l => l.id === leadId);
     if (leadIndex === -1) return null;
 
+    const existingLead = campaign.leads[leadIndex];
     const updatedLead: CampaignLead = {
-      ...campaign.leads[leadIndex],
-      ...data
+      ...existingLead,
+      ...(data.status !== undefined ? { status: data.status } : {}),
+      ...(data.attempts !== undefined ? { attempts: data.attempts } : {}),
+      ...(data.lastDialedAt !== undefined ? { lastDialedAt: data.lastDialedAt } : {}),
+      ...(data.notes !== undefined ? { notes: data.notes } : {})
     };
 
     campaign.leads[leadIndex] = updatedLead;
@@ -2817,14 +2998,17 @@ export class MemoryDatabase implements IDatabase {
       .filter(p => p.organizationId === data.organizationId && p.employeeId === data.employeeId && p.timestamp.startsWith(todayStr))
       .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
+    // Calculate total genuine distance (skip mock locations & impossible GPS jumps > 180 km/h)
     let distanceKm = 0;
     for (let i = 1; i < employeePings.length; i++) {
-      distanceKm += this.calculateDistanceKm(
-        employeePings[i - 1].latitude,
-        employeePings[i - 1].longitude,
-        employeePings[i].latitude,
-        employeePings[i].longitude
-      );
+      const prev = employeePings[i - 1];
+      const curr = employeePings[i];
+      if (prev.isMockLocation || curr.isMockLocation) continue;
+      if ((curr.accuracy ?? 0) > 150) continue;
+      const segKm = this.calculateDistanceKm(prev.latitude, prev.longitude, curr.latitude, curr.longitude);
+      const dtHours = Math.max((new Date(curr.timestamp).getTime() - new Date(prev.timestamp).getTime()) / 3600000, 1 / 3600);
+      if (segKm / dtHours > 180) continue;
+      distanceKm += segKm;
     }
     distanceKm = Math.round(distanceKm * 10) / 10;
 
@@ -2834,23 +3018,23 @@ export class MemoryDatabase implements IDatabase {
       organizationId: data.organizationId,
       employeeId: data.employeeId,
       employeeName,
-      checkInTime: record ? record.checkInTime : new Date(Date.now() - 8 * 3600000).toISOString(),
+      checkInTime: record ? record.checkInTime : checkOutTime,
       checkInLat: record ? record.checkInLat : data.latitude,
       checkInLng: record ? record.checkInLng : data.longitude,
-      checkInAddress: record ? record.checkInAddress : 'Field Office / Client Territory',
-      checkInBattery: record ? record.checkInBattery : 95,
+      checkInAddress: record ? record.checkInAddress : 'No matching check-in recorded',
+      checkInBattery: record ? record.checkInBattery : data.batteryLevel,
       checkOutTime,
       checkOutLat: data.latitude,
       checkOutLng: data.longitude,
       checkOutAddress: data.address || 'Field Shift End Point',
-      checkOutBattery: data.batteryLevel ?? 25,
+      checkOutBattery: data.batteryLevel,
       status: 'CHECKED_OUT',
-      totalDurationMinutes: totalMinutes || 480,
+      totalDurationMinutes: totalMinutes,
       totalDistanceKm: Math.max(distanceKm, record?.totalDistanceKm || 0),
-      isMockDetected: data.isMock || record?.isMockDetected || false,
+      isMockDetected: Boolean(data.isMock || record?.isMockDetected),
       remarks: data.remarks || record?.remarks,
-      createdAt: record?.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      createdAt: record?.createdAt || checkOutTime,
+      updatedAt: checkOutTime
     };
 
     this.attendances.set(id, record);
@@ -3058,7 +3242,8 @@ export class MemoryDatabase implements IDatabase {
       );
 
       const status: AttendanceStatus = todayAttendance?.status || 'CHECKED_OUT';
-      const isOnline = status === 'CHECKED_IN';
+      const lastPingAgeMs = lastPing ? Date.now() - new Date(lastPing.timestamp).getTime() : Infinity;
+      const isOnline = status === 'CHECKED_IN' && lastPingAgeMs <= 15 * 60000;
 
       result.push({
         employeeId: mem.id,
@@ -3072,8 +3257,8 @@ export class MemoryDatabase implements IDatabase {
         todayDistanceKm,
         todayVisitsCount: todayVisits.length,
         isOnline,
-        currentSpeedKmH: lastPing?.speed || 0,
-        batteryLevel: lastPing?.batteryLevel || todayAttendance?.checkInBattery || 85
+        currentSpeedKmH: lastPing?.speed ?? 0,
+        batteryLevel: lastPing?.batteryLevel ?? todayAttendance?.checkInBattery
       });
     }
 
@@ -3114,7 +3299,8 @@ export class MemoryDatabase implements IDatabase {
   }> {
     const targetDate = dateStr || new Date().toISOString().split('T')[0];
     const mem = this.memberships.get(employeeId);
-    const prof = mem ? this.profiles.get(mem.userId) : null;
+    const validMem = mem && mem.organizationId === orgId ? mem : undefined;
+    const prof = validMem ? this.profiles.get(validMem.userId) : null;
     const employeeName = prof?.fullName || 'Field Agent';
 
     const pings = this.locationPings
@@ -3249,8 +3435,8 @@ export class MemoryDatabase implements IDatabase {
         name: 'Q4 High-Touch Enterprise Outbound',
         description: 'Targeting mid-size BPO and telesales operations (10-50 callers) for SIM recording and desktop tracking.',
         assignedEmployeeIds: [
-          '22222222-2222-2222-2222-222222222203', // Rahul Verma
-          '22222222-2222-2222-2222-222222222204'  // Sneha Rao
+          '66666666-6666-6666-6666-666666666603', // Rahul Verma (membership ID)
+          '66666666-6666-6666-6666-666666666604'  // Sneha Rao (membership ID)
         ],
         status: 'ACTIVE',
         totalLeads: c1Leads.length,
@@ -3299,7 +3485,7 @@ export class MemoryDatabase implements IDatabase {
         name: 'Inbound Trial Signups Follow-up',
         description: 'Warm inbound trial accounts that downloaded the Android APK in the last 48 hours.',
         assignedEmployeeIds: [
-          '22222222-2222-2222-2222-222222222203'
+          '66666666-6666-6666-6666-666666666603'
         ],
         status: 'ACTIVE',
         totalLeads: c2Leads.length,
@@ -3320,7 +3506,7 @@ export class MemoryDatabase implements IDatabase {
         organizationId: defaultOrgId,
         url: 'https://hooks.zapier.com/hooks/catch/1982345/teletrack-crm-sync',
         events: ['call.completed', 'recording.analyzed', 'lead.qualified'],
-        secret: 'whsec_teletrack_live_sync_2026',
+        secret: `whsec_${crypto.randomBytes(16).toString('hex')}`,
         isActive: true,
         createdAt: new Date().toISOString()
       };

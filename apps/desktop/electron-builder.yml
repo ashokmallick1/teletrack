@@ -1,0 +1,30 @@
+appId: io.teletrack.desktop
+productName: TeleTrack Desktop Agent
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+win:
+  target:
+    - nsis
+  artifactName: teletrack-windows-${version}-setup.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  runAfterFinish: true
+mac:
+  target:
+    - dmg
+  arch:
+    - arm64
+    - x64
+  artifactName: teletrack-mac-${version}-${arch}.${ext}
+  extendInfo:
+    NSAppleEventsUsageDescription: TeleTrack tracks the active application window to measure work productivity.
+linux:
+  target:
+    - AppImage
+    - deb
+  artifactName: teletrack-linux-${version}-${arch}.${ext}
+  category: Office

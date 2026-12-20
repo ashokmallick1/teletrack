@@ -4,26 +4,49 @@ import { DesktopTracker, ActiveWindowSample } from './tracker';
 import { DesktopApiClient } from './api';
 import { IngestDesktopActivityDto, WorkStatus } from '@teletrack/shared-types';
 
+type ClockType = 'CLOCK_IN' | 'CLOCK_OUT' | 'BREAK_START' | 'BREAK_END';
+
+interface QueuedClockEvent {
+  type: ClockType;
+  note?: string;
+}
+
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) {
+  app.quit();
+}
+
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let tracker: DesktopTracker | null = null;
+let flushTimer: NodeJS.Timeout | null = null;
+let flushInFlight = false;
 let isQuitting = false;
 const apiClient = new DesktopApiClient();
 
 // Live State
-let currentWorkStatus: WorkStatus = 'WORKING';
+let currentWorkStatus: WorkStatus = apiClient.isEnrolled() ? 'WORKING' : 'OFFLINE';
 let liveSample: ActiveWindowSample | null = null;
-let queuedSlots: IngestDesktopActivityDto[] = [];
+const persisted = apiClient.loadQueue<QueuedClockEvent>();
+let queuedSlots: IngestDesktopActivityDto[] = persisted.slots;
+let queuedClockEvents: QueuedClockEvent[] = persisted.clockEvents;
+let currentDayKey = new Date().toISOString().split('T')[0];
 let todayActiveSeconds = 0;
 let todayProductiveSeconds = 0;
 let todayIdleSeconds = 0;
 
-// Create a simple procedural tray icon (16x16 PNG buffer with letter 'T')
-function createTrayIcon(color = '#3b82f6'): Electron.NativeImage {
-  // A clean 16x16 bitmap with a colored circle
+function resetCountersIfNewDay() {
+  const today = new Date().toISOString().split('T')[0];
+  if (today !== currentDayKey) {
+    currentDayKey = today;
+    todayActiveSeconds = 0;
+    todayProductiveSeconds = 0;
+    todayIdleSeconds = 0;
+  }
+}
+
+function createTrayIcon(color = '#2563eb'): Electron.NativeImage {
   const size = 16;
-  const canvas = nativeImage.createEmpty();
-  // Use nativeImage dataURL for cross-platform reliability without external assets
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
     <rect width="${size}" height="${size}" rx="4" fill="${color}"/>
     <text x="50%" y="72%" font-family="Arial, sans-serif" font-weight="bold" font-size="11" fill="white" text-anchor="middle">T</text>
@@ -45,29 +68,28 @@ function updateTrayMenu() {
       label: currentWorkStatus === 'WORKING' ? 'Pause Work' : 'Clock In / Resume Work',
       enabled: isEnrolled,
       click: () => {
-        handleClockAction(currentWorkStatus === 'WORKING' ? 'CLOCK_OUT' : 'CLOCK_IN');
+        void handleClockAction(currentWorkStatus === 'WORKING' ? 'CLOCK_OUT' : 'CLOCK_IN');
       }
     },
     {
       label: currentWorkStatus === 'ON_BREAK' ? 'End Break' : 'Take a Break',
       enabled: isEnrolled,
       click: () => {
-        handleClockAction(currentWorkStatus === 'ON_BREAK' ? 'BREAK_END' : 'BREAK_START');
+        void handleClockAction(currentWorkStatus === 'ON_BREAK' ? 'BREAK_END' : 'BREAK_START');
       }
     },
     { type: 'separator' },
     {
       label: 'Open TeleTrack Window',
       click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        mainWindow?.show();
+        mainWindow?.focus();
       }
     },
     {
       label: 'Quit Agent',
       click: () => {
+        isQuitting = true;
         app.quit();
       }
     }
@@ -80,14 +102,23 @@ function updateTrayMenu() {
 function getAppState() {
   return {
     isEnrolled: apiClient.isEnrolled(),
-    config: apiClient.config,
+    config: {
+      apiUrl: apiClient.config.apiUrl,
+      deviceId: apiClient.config.deviceId,
+      organizationId: apiClient.config.organizationId,
+      organizationName: apiClient.config.organizationName,
+      employeeId: apiClient.config.employeeId,
+      employeeName: apiClient.config.employeeName
+    },
     workStatus: currentWorkStatus,
     liveSample,
+    pendingSlotsCount: queuedSlots.length,
     todayStats: {
       activeSeconds: todayActiveSeconds,
       productiveSeconds: todayProductiveSeconds,
       idleSeconds: todayIdleSeconds,
-      productivePercentage: todayActiveSeconds > 0 ? Math.round((todayProductiveSeconds / todayActiveSeconds) * 100) : 0
+      productivePercentage:
+        todayActiveSeconds > 0 ? Math.round((todayProductiveSeconds / todayActiveSeconds) * 100) : 0
     }
   };
 }
@@ -99,7 +130,64 @@ function broadcastState() {
   updateTrayMenu();
 }
 
-async function handleClockAction(type: 'CLOCK_IN' | 'CLOCK_OUT' | 'BREAK_START' | 'BREAK_END') {
+function startTrackingLoop() {
+  if (!apiClient.isEnrolled()) return;
+  if (!tracker) {
+    tracker = new DesktopTracker(180000);
+  }
+  tracker.start(sample => {
+    resetCountersIfNewDay();
+    liveSample = sample;
+
+    if (currentWorkStatus === 'WORKING' || currentWorkStatus === 'IDLE') {
+      if (sample.isIdle) {
+        currentWorkStatus = 'IDLE';
+        todayIdleSeconds += sample.elapsedSeconds;
+      } else {
+        currentWorkStatus = 'WORKING';
+        todayActiveSeconds += sample.elapsedSeconds;
+        if (sample.category === 'PRODUCTIVE') {
+          todayProductiveSeconds += sample.elapsedSeconds;
+        }
+      }
+
+      queuedSlots.push({
+        startedAt: sample.timestamp,
+        durationSeconds: sample.elapsedSeconds,
+        processName: sample.processName,
+        windowTitle: sample.windowTitle,
+        category: sample.category,
+        isIdle: sample.isIdle,
+        idleSeconds: Math.round(sample.idleMs / 1000)
+      });
+      if (queuedSlots.length > 5000) {
+        queuedSlots = queuedSlots.slice(-5000);
+      }
+      apiClient.saveQueue(queuedSlots, queuedClockEvents);
+    }
+
+    broadcastState();
+  });
+}
+
+function stopTrackingAndClear() {
+  tracker?.stop();
+  liveSample = null;
+  queuedSlots = [];
+  queuedClockEvents = [];
+  todayActiveSeconds = 0;
+  todayProductiveSeconds = 0;
+  todayIdleSeconds = 0;
+  currentWorkStatus = 'OFFLINE';
+}
+
+function handleUnauthorized() {
+  apiClient.clearConfig();
+  stopTrackingAndClear();
+  broadcastState();
+}
+
+async function handleClockAction(type: ClockType) {
   if (type === 'CLOCK_IN' || type === 'BREAK_END') {
     currentWorkStatus = 'WORKING';
   } else if (type === 'CLOCK_OUT') {
@@ -108,8 +196,66 @@ async function handleClockAction(type: 'CLOCK_IN' | 'CLOCK_OUT' | 'BREAK_START' 
     currentWorkStatus = 'ON_BREAK';
   }
 
-  await apiClient.recordClock(type);
+  const res = await apiClient.recordClock(type);
+  if (res.unauthorized) {
+    handleUnauthorized();
+    return;
+  }
+  if (!res.ok) {
+    queuedClockEvents.push({ type });
+    apiClient.saveQueue(queuedSlots, queuedClockEvents);
+  }
   broadcastState();
+}
+
+async function flushQueues() {
+  if (flushInFlight || !apiClient.isEnrolled() || currentWorkStatus === 'OFFLINE') return;
+  flushInFlight = true;
+  try {
+    // Flush deferred clock events first
+    if (queuedClockEvents.length > 0) {
+      const remaining: QueuedClockEvent[] = [];
+      for (const evt of queuedClockEvents) {
+        const res = await apiClient.recordClock(evt.type, evt.note);
+        if (res.unauthorized) {
+          handleUnauthorized();
+          return;
+        }
+        if (!res.ok) remaining.push(evt);
+      }
+      queuedClockEvents = remaining;
+      apiClient.saveQueue(queuedSlots, queuedClockEvents);
+    }
+
+    if (queuedSlots.length > 0) {
+      const batch = queuedSlots.slice(0, 500);
+      const rest = queuedSlots.slice(500);
+      const res = await apiClient.uploadActivity(
+        batch,
+        currentWorkStatus,
+        liveSample?.processName,
+        liveSample?.windowTitle
+      );
+      if (res.unauthorized) {
+        handleUnauthorized();
+        return;
+      }
+      if (res.ok) {
+        queuedSlots = [...rest, ...queuedSlots.slice(batch.length + rest.length)];
+        apiClient.saveQueue(queuedSlots, queuedClockEvents);
+      }
+    } else {
+      const res = await apiClient.uploadActivity(
+        [],
+        currentWorkStatus,
+        liveSample?.processName,
+        liveSample?.windowTitle
+      );
+      if (res.unauthorized) handleUnauthorized();
+    }
+  } finally {
+    flushInFlight = false;
+  }
 }
 
 function createWindow() {
@@ -123,14 +269,20 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true
     }
   });
+
+  // Harden navigation & external popups
+  mainWindow.webContents.on('will-navigate', event => {
+    event.preventDefault();
+  });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   mainWindow.loadFile(path.join(__dirname, 'renderer/index.html'));
 
   mainWindow.on('close', event => {
-    // Minimize to tray instead of quitting
     if (!isQuitting) {
       event.preventDefault();
       mainWindow?.hide();
@@ -138,89 +290,44 @@ function createWindow() {
   });
 }
 
-// Activity flush interval (every 30 seconds)
-setInterval(async () => {
-  if (!apiClient.isEnrolled() || currentWorkStatus === 'OFFLINE') return;
-
-  if (queuedSlots.length > 0) {
-    const slotsToUpload = [...queuedSlots];
-    queuedSlots = [];
-
-    const ok = await apiClient.uploadActivity(
-      slotsToUpload,
-      currentWorkStatus,
-      liveSample?.processName,
-      liveSample?.windowTitle
-    );
-
-    if (!ok) {
-      // Re-queue on network error
-      queuedSlots.unshift(...slotsToUpload.slice(-50));
-    }
-  } else {
-    // Send periodic heartbeat even if no active slots
-    await apiClient.uploadActivity(
-      [],
-      currentWorkStatus,
-      liveSample?.processName,
-      liveSample?.windowTitle
-    );
+app.on('second-instance', () => {
+  if (mainWindow) {
+    mainWindow.show();
+    mainWindow.focus();
   }
-}, 30000);
+});
 
-// Initialize App
 app.whenReady().then(() => {
   createWindow();
 
-  // Create Tray
   tray = new Tray(createTrayIcon('#2563eb'));
   tray.on('click', () => {
-    if (mainWindow) {
-      if (mainWindow.isVisible()) {
-        mainWindow.hide();
-      } else {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+    if (!mainWindow) return;
+    if (mainWindow.isVisible()) {
+      mainWindow.hide();
+    } else {
+      mainWindow.show();
+      mainWindow.focus();
     }
   });
   updateTrayMenu();
 
-  // Start Tracker
-  tracker = new DesktopTracker(180000);
-  tracker.start(sample => {
-    liveSample = sample;
+  if (apiClient.isEnrolled()) {
+    startTrackingLoop();
+  }
 
-    if (currentWorkStatus === 'WORKING' || currentWorkStatus === 'IDLE') {
-      // Auto-update workStatus based on idle detection
-      if (sample.isIdle) {
-        currentWorkStatus = 'IDLE';
-        todayIdleSeconds += 5;
-      } else {
-        currentWorkStatus = 'WORKING';
-        todayActiveSeconds += 5;
-        if (sample.category === 'PRODUCTIVE') {
-          todayProductiveSeconds += 5;
-        }
-      }
-
-      queuedSlots.push({
-        startedAt: sample.timestamp,
-        durationSeconds: 5,
-        processName: sample.processName,
-        windowTitle: sample.windowTitle,
-        category: sample.category,
-        isIdle: sample.isIdle,
-        idleSeconds: Math.round(sample.idleMs / 1000)
-      });
-    }
-
-    broadcastState();
-  });
+  flushTimer = setInterval(() => {
+    void flushQueues();
+  }, 30000);
 });
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (flushTimer) {
+    clearInterval(flushTimer);
+    flushTimer = null;
+  }
+  apiClient.saveQueue(queuedSlots, queuedClockEvents);
   tracker?.stop();
 });
 
@@ -228,23 +335,25 @@ app.on('before-quit', () => {
 ipcMain.handle('get-state', () => getAppState());
 
 ipcMain.handle('login', async (_event, data) => {
-  if (data.apiUrl) {
-    apiClient.saveConfig({ apiUrl: data.apiUrl });
-  }
-  const result = await apiClient.enroll(data.email, data.password, data.orgCode);
+  const result = await apiClient.enroll(data.email, data.password, data.orgCode, data.apiUrl);
   currentWorkStatus = 'WORKING';
+  startTrackingLoop();
   broadcastState();
-  return result;
+  return {
+    deviceId: result.deviceId,
+    organizationName: result.organizationName,
+    employeeName: result.employeeName
+  };
 });
 
 ipcMain.handle('logout', () => {
   apiClient.clearConfig();
-  currentWorkStatus = 'OFFLINE';
+  stopTrackingAndClear();
   broadcastState();
   return { success: true };
 });
 
-ipcMain.handle('clock-action', async (_event, type) => {
+ipcMain.handle('clock-action', async (_event, type: ClockType) => {
   await handleClockAction(type);
   return { success: true };
 });

@@ -44,9 +44,13 @@ export const Productivity: React.FC = () => {
       ]);
       setData(overview);
       setDesktopDevices(devs);
-      if (overview.employees.length > 0 && !selectedEmployee) {
-        setSelectedEmployee(overview.employees[0]);
-      }
+      setSelectedEmployee(prev => {
+        if (prev) {
+          const match = overview.employees.find(e => e.employeeId === prev.employeeId);
+          if (match) return match;
+        }
+        return overview.employees[0] || null;
+      });
     } catch (err) {
       console.error('Failed to load productivity data:', err);
     } finally {
@@ -55,11 +59,12 @@ export const Productivity: React.FC = () => {
   };
 
   useEffect(() => {
+    setSelectedEmployee(null);
     loadData();
     // Auto-refresh live heartbeat every 20 seconds
     const interval = setInterval(loadData, 20000);
     return () => clearInterval(interval);
-  }, [activeOrg]);
+  }, [activeOrg?.id]);
 
   const formatDuration = (secs: number) => {
     const h = Math.floor(secs / 3600);
@@ -120,12 +125,11 @@ export const Productivity: React.FC = () => {
             <span>Mobile APK</span>
           </a>
           <a
-            href="/teletrack-desktop.zip"
-            download="teletrack-desktop.zip"
+            href="/downloads"
             className="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-sm transition"
           >
             <Laptop className="h-4 w-4" />
-            <span>Download Windows Agent (.zip)</span>
+            <span>Download Desktop Agent</span>
           </a>
           <button
             onClick={loadData}
@@ -200,7 +204,7 @@ export const Productivity: React.FC = () => {
           }`}
         >
           <Laptop className="h-4 w-4" />
-          <span>Enrolled Windows PCs ({desktopDevices.length})</span>
+          <span>Enrolled Desktops ({desktopDevices.length})</span>
         </button>
       </div>
 
@@ -245,7 +249,7 @@ export const Productivity: React.FC = () => {
                         <td className="px-6 py-4 whitespace-nowrap">
                           <div className="flex items-center gap-3">
                             <div className="h-9 w-9 rounded-full bg-blue-50 text-blue-700 flex items-center justify-center font-bold text-sm border border-blue-200">
-                              {emp.employeeName.charAt(0)}
+                              {(emp.employeeName || '?').charAt(0)}
                             </div>
                             <div>
                               <p className="font-semibold text-slate-900">{emp.employeeName}</p>
@@ -444,9 +448,9 @@ export const Productivity: React.FC = () => {
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between">
               <div>
-                <h3 className="font-bold text-slate-900 text-sm">Enrolled Windows Desktop Machines</h3>
+                <h3 className="font-bold text-slate-900 text-sm">Enrolled Desktop Machines</h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Laptops and desktop computers reporting employee work telemetry
+                  Windows, macOS, and Linux computers reporting employee work telemetry
                 </p>
               </div>
             </div>
@@ -516,7 +520,7 @@ export const Productivity: React.FC = () => {
                   {desktopDevices.length === 0 && (
                     <tr>
                       <td colSpan={6} className="px-6 py-12 text-center text-sm text-slate-400">
-                        No Windows desktop agents enrolled yet. Install the desktop agent in <code>apps/desktop</code> to link employee computers.
+                        No desktop agents enrolled yet. Download and sign into the TeleTrack Desktop Agent from the Downloads page to link employee computers.
                       </td>
                     </tr>
                   )}

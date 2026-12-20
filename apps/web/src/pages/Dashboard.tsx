@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import {
   PhoneCall,
@@ -42,7 +43,11 @@ import {
 import { DirectionBadge, OutcomeBadge } from '../components/Badge';
 
 export const Dashboard: React.FC = () => {
-  const { client, activeOrg } = useAuth();
+  const { client, activeOrg, activeMembership, user } = useAuth();
+  const canAdmin =
+    Boolean(user?.isSuperAdmin) ||
+    activeMembership?.role === 'ORG_OWNER' ||
+    activeMembership?.role === 'ORG_ADMIN';
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [trends, setTrends] = useState<DailyCallTrend[]>([]);
   const [employees, setEmployees] = useState<EmployeePerformance[]>([]);
@@ -112,22 +117,24 @@ export const Dashboard: React.FC = () => {
             <Calendar className="h-4 w-4 text-slate-400" />
             <span>Timezone: {activeOrg?.timezone || 'UTC'}</span>
           </div>
-          <button
-            onClick={async () => {
-              if (confirm('Clear pre-seeded sample calls so only real phone call logs appear?')) {
-                try {
-                  await client.clearDemoCalls();
-                  loadData();
-                } catch (e: any) {
-                  alert('Error clearing demo calls: ' + e.message);
+          {canAdmin && (
+            <button
+              onClick={async () => {
+                if (confirm('Clear pre-seeded sample calls so only real phone call logs appear?')) {
+                  try {
+                    await client.clearDemoCalls();
+                    loadData();
+                  } catch (e: any) {
+                    alert('Error clearing demo calls: ' + e.message);
+                  }
                 }
-              }
-            }}
-            className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs font-semibold hover:bg-rose-100 transition shadow-sm"
-            title="Remove pre-seeded dummy calls and show only real phone calls"
-          >
-            Clear Demo Calls
-          </button>
+              }}
+              className="px-3 py-1.5 bg-rose-50 border border-rose-200 text-rose-700 rounded-lg text-xs font-semibold hover:bg-rose-100 transition shadow-sm"
+              title="Remove pre-seeded dummy calls and show only real phone calls"
+            >
+              Clear Demo Calls
+            </button>
+          )}
           <button
             onClick={loadData}
             className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 transition shadow-sm"
@@ -146,9 +153,9 @@ export const Dashboard: React.FC = () => {
               <span className="font-semibold">{staleDevices.length} device(s)</span> have delayed synchronization. Verify battery optimization or network connection on employee handsets.
             </p>
           </div>
-          <a href="/devices" className="text-xs font-semibold text-amber-900 underline hover:no-underline shrink-0">
+          <Link to="/devices" className="text-xs font-semibold text-amber-900 underline hover:no-underline shrink-0">
             View Devices &rarr;
-          </a>
+          </Link>
         </div>
       )}
 
@@ -231,12 +238,12 @@ export const Dashboard: React.FC = () => {
           </div>
         </div>
         <div className="flex items-center gap-2.5 shrink-0 w-full md:w-auto">
-          <a
-            href="/reports"
+          <Link
+            to="/reports"
             className="w-full md:w-auto text-center px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs rounded-xl shadow-sm transition"
           >
             Explore Detailed Reports &rarr;
-          </a>
+          </Link>
         </div>
       </div>
 
@@ -331,21 +338,25 @@ export const Dashboard: React.FC = () => {
 
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 shrink-0">
             <div className="bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/15 text-center">
-              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Avg Quality Score</span>
-              <span className="text-2xl font-extrabold text-white">91.4%</span>
-              <span className="text-[10px] text-emerald-400 block font-semibold mt-0.5">✓ 98% Compliance</span>
+              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Speech Pipeline</span>
+              <span className="text-sm font-extrabold text-white block mt-1">Whisper + GPT</span>
+              <span className="text-[10px] text-amber-300 block font-semibold mt-0.5">Heuristic if no key</span>
             </div>
 
             <div className="bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/15 text-center">
-              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Positive Sentiment</span>
-              <span className="text-2xl font-extrabold text-emerald-400">82.0%</span>
-              <span className="text-[10px] text-slate-300 block font-semibold mt-0.5">Interested Leads</span>
+              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Answer Rate</span>
+              <span className="text-2xl font-extrabold text-emerald-400">
+                {overview && overview.totalCalls > 0
+                  ? `${Math.round((overview.answeredCalls / overview.totalCalls) * 100)}%`
+                  : '0%'}
+              </span>
+              <span className="text-[10px] text-slate-300 block font-semibold mt-0.5">Live telemetry</span>
             </div>
 
             <div className="bg-white/10 backdrop-blur-md px-4 py-3 rounded-2xl border border-white/15 text-center col-span-2 sm:col-span-1">
-              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Top Objection</span>
-              <span className="text-xs font-bold text-amber-300 block mt-1 line-clamp-1">Budget / Pricing</span>
-              <span className="text-[10px] text-slate-300 block font-semibold mt-0.5">Handled effectively</span>
+              <span className="text-[10px] uppercase font-bold text-indigo-300 block">Recordings</span>
+              <span className="text-xs font-bold text-indigo-200 block mt-1">Signed playback</span>
+              <span className="text-[10px] text-slate-300 block font-semibold mt-0.5">Open call history</span>
             </div>
           </div>
         </div>
@@ -360,9 +371,9 @@ export const Dashboard: React.FC = () => {
               <h2 className="text-base font-semibold text-slate-900">Employee Activity Leaderboard</h2>
               <p className="text-xs text-slate-500">Top telecallers by connected volume</p>
             </div>
-            <a href="/employees" className="text-xs font-semibold text-blue-600 hover:text-blue-700">
+            <Link to="/employees" className="text-xs font-semibold text-blue-600 hover:text-blue-700">
               View All &rarr;
-            </a>
+            </Link>
           </div>
 
           <div className="overflow-x-auto">
@@ -410,17 +421,23 @@ export const Dashboard: React.FC = () => {
               <h2 className="text-base font-semibold text-slate-900">Recent Call Stream</h2>
               <p className="text-xs text-slate-500">Latest synchronized SIM events</p>
             </div>
-            <a href="/calls" className="text-xs font-semibold text-blue-600 hover:text-blue-700">
+            <Link to="/calls" className="text-xs font-semibold text-blue-600 hover:text-blue-700">
               View All History &rarr;
-            </a>
+            </Link>
           </div>
 
           <div className="space-y-3">
             {recentCalls.map(c => (
               <div key={c.id} className="p-3 rounded-xl border border-slate-100 flex items-center justify-between hover:bg-slate-50/60 transition">
                 <div className="flex items-center gap-3">
-                  <div className="h-8 w-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 font-bold text-xs">
-                    {c.direction === 'INCOMING' ? 'IN' : 'OUT'}
+                  <div className="h-8 w-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 font-bold text-[10px]">
+                    {c.direction === 'INCOMING'
+                      ? 'IN'
+                      : c.direction === 'OUTGOING'
+                      ? 'OUT'
+                      : c.direction === 'MISSED'
+                      ? 'MISS'
+                      : 'REJ'}
                   </div>
                   <div>
                     <p className="text-sm font-semibold text-slate-900 font-mono">{c.displayPhoneNumber}</p>
@@ -460,6 +477,10 @@ export const Dashboard: React.FC = () => {
         call={selectedCall}
         isOpen={!!selectedCall}
         onClose={() => setSelectedCall(null)}
+        onAnalysisUpdated={updated => {
+          setSelectedCall(updated);
+          setRecentCalls(prev => prev.map(c => (c.id === updated.id ? updated : c)));
+        }}
       />
     </div>
   );
