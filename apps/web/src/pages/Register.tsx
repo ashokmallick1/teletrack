@@ -27,8 +27,9 @@ export const Register: React.FC = () => {
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
 
-  // Twilio SMS OTP verification state
+  // Twilio WhatsApp / SMS OTP verification state
   const [otpRequired, setOtpRequired] = useState(false);
+  const [otpChannel, setOtpChannel] = useState<'whatsapp' | 'sms'>('whatsapp');
   const [challengeId, setChallengeId] = useState<string | null>(null);
   const [maskedPhone, setMaskedPhone] = useState<string>('');
   const [otpCode, setOtpCode] = useState('');
@@ -86,11 +87,12 @@ export const Register: React.FC = () => {
     }
     setSendingOtp(true);
     try {
-      const res = await client.sendSignupOtp(email.trim(), phone.trim());
+      const res = await client.sendSignupOtp(email.trim(), phone.trim(), otpChannel);
       setChallengeId(res.challengeId);
       setMaskedPhone(res.maskedPhone);
+      if (res.channel) setOtpChannel(res.channel);
     } catch (err: any) {
-      setError(err.message || 'Failed to send SMS verification code');
+      setError(err.message || 'Failed to send verification code');
     } finally {
       setSendingOtp(false);
     }
@@ -160,9 +162,9 @@ export const Register: React.FC = () => {
                 </span>
               )}
               {otpRequired && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                   <Smartphone className="h-3 w-3" />
-                  Twilio SMS 2FA
+                  Twilio WhatsApp / SMS 2FA
                 </span>
               )}
             </div>
@@ -257,9 +259,37 @@ export const Register: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
-                  Mobile Number (Twilio SMS 2FA){otpRequired ? ' *' : ' (Recommended)'}
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                    Mobile Number (WhatsApp / SMS 2FA){otpRequired ? ' *' : ' (Recommended)'}
+                  </label>
+                  {otpRequired && (
+                    <div className="flex gap-1 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() => setOtpChannel('whatsapp')}
+                        className={`px-2 py-0.5 rounded font-semibold border ${
+                          otpChannel === 'whatsapp'
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                            : 'bg-white text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        WhatsApp
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOtpChannel('sms')}
+                        className={`px-2 py-0.5 rounded font-semibold border ${
+                          otpChannel === 'sms'
+                            ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                            : 'bg-white text-slate-500 border-slate-200'
+                        }`}
+                      >
+                        SMS
+                      </button>
+                    </div>
+                  )}
+                </div>
                 <div className="mt-1 flex gap-2">
                   <input
                     type="tel"
@@ -274,18 +304,22 @@ export const Register: React.FC = () => {
                       type="button"
                       disabled={sendingOtp || !phone.trim()}
                       onClick={handleSendOtp}
-                      className="px-3.5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold disabled:opacity-50 transition shrink-0"
+                      className={`px-3.5 py-2.5 rounded-lg text-white text-xs font-semibold disabled:opacity-50 transition shrink-0 ${
+                        otpChannel === 'whatsapp'
+                          ? 'bg-emerald-600 hover:bg-emerald-700'
+                          : 'bg-indigo-600 hover:bg-indigo-700'
+                      }`}
                     >
-                      {sendingOtp ? 'Sending...' : challengeId ? 'Resend OTP' : 'Send OTP'}
+                      {sendingOtp ? 'Sending...' : challengeId ? 'Resend OTP' : otpChannel === 'whatsapp' ? 'Send WhatsApp' : 'Send SMS'}
                     </button>
                   )}
                 </div>
               </div>
 
               {otpRequired && challengeId && (
-                <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-indigo-900">
-                    Twilio Verification Code (sent to {maskedPhone})
+                <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-emerald-900">
+                    {otpChannel === 'whatsapp' ? 'WhatsApp' : 'SMS'} Verification Code (sent to {maskedPhone})
                   </label>
                   <input
                     type="text"
@@ -294,8 +328,8 @@ export const Register: React.FC = () => {
                     maxLength={10}
                     value={otpCode}
                     onChange={e => setOtpCode(e.target.value.replace(/\D/g, ''))}
-                    placeholder="Enter 6-digit SMS OTP"
-                    className="block w-full rounded-lg border border-indigo-300 bg-white px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 focus:border-indigo-500 focus:outline-none"
+                    placeholder="Enter 6-digit OTP"
+                    className="block w-full rounded-lg border border-emerald-300 bg-white px-3.5 py-2.5 text-sm font-mono tracking-widest text-slate-900 focus:border-emerald-500 focus:outline-none"
                   />
                 </div>
               )}

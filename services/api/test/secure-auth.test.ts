@@ -34,7 +34,10 @@ describe('Secure Auth: Pre-Approved Org Allowlist, Org IDs, 4-Tier Roles, Twilio
     'TWILIO_ACCOUNT_SID',
     'TWILIO_AUTH_TOKEN',
     'TWILIO_VERIFY_SERVICE_SID',
+    'TWILIO_WHATSAPP_FROM',
+    'TWILIO_WHATSAPP_CONTENT_SID',
     'TWILIO_FROM_NUMBER',
+    'TWILIO_DEFAULT_CHANNEL',
     'REQUIRE_TWILIO_MFA',
     'PREAPPROVED_ORG_ADMIN_EMAILS'
   ];
@@ -584,7 +587,137 @@ describe('Secure Auth: Pre-Approved Org Allowlist, Org IDs, 4-Tier Roles, Twilio
       expect(cfgRes.status).toBe(200);
       expect(cfgRes.body.supabaseAuthEnabled).toBe(true);
       expect(cfgRes.body.supabaseStorageEnabled).toBe(true);
+      expect(cfgRes.body.emailOtpEnabled).toBe(true);
       expect(cfgRes.body.allowlistRequired).toBe(true);
+    });
+  });
+
+  describe('5. Passwordless WhatsApp Login (Twilio) & Email OTP Login (Supabase)', () => {
+    it('completes passwordless WhatsApp login using approved Meta authentication template and switches to SMS on resend', async () => {
+      process.env.TWILIO_ACCOUNT_SID = 'AC_TEST_WA_SID';
+      process.env.TWILIO_AUTH_TOKEN = 'test_wa_token';
+      process.env.TWILIO_WHATSAPP_FROM = 'whatsapp:+18316037224';
+      process.env.TWILIO_WHATSAPP_CONTENT_SID = 'HXa47ac9606e14a9fee50047f4c34ca7fa';
+      process.env.TWILIO_FROM_NUMBER = '+18316037224';
+      process.env.TWILIO_DEFAULT_CHANNEL = 'whatsapp';
+
+      let lastSentOtp = '';
+      const sentBodies: string[] = [];
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const bodyStr = String(init?.body || '');
+        if (url.includes('/Messages.json')) {
+          sentBodies.push(bodyStr);
+          const params = new URLSearchParams(bodyStr);
+          if (params.get('ContentVariables')) {
+            lastSentOtp = JSON.parse(params.get('ContentVariables')!)['1'];
+          } else if (params.get('Body')) {
+            const m = params.get('Body')!.match(/\b(\d{6})\b/);
+            if (m) lastSentOtp = m[1];
+          }
+          return new Response(JSON.stringify({ sid: 'SM_MOCK_WA_1' }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        throw new Error(`Unexpected Twilio fetch: ${url}`);
+      });
+
+      // Unknown mobile returns 404
+      const unknownRes = await request(app)
+        .post('/api/v1/auth/whatsapp/send-otp')
+        .send({ phone: '+919999900000' });
+      expect(unknownRes.status).toBe(404);
+
+      // Registered owner mobile triggers WhatsApp Authentication template via Twilio
+      const sendRes = await request(app)
+        .post('/api/v1/auth/whatsapp/send-otp')
+        .send({ phone: '+919876501234', orgCode: novaOrgCode, channel: 'whatsapp' });
+      expect(sendRes.status).toBe(200);
+      expect(sendRes.body.mfaRequired).toBe(true);
+      expect(sendRes.body.channel).toBe('whatsapp');
+      expect(sendRes.body.challengeToken).toBeDefined();
+      expect(lastSentOtp).toMatch(/^\d{6}$/);
+
+      const firstParams = new URLSearchParams(sentBodies[0]);
+      expect(firstParams.get('To')).toBe('whatsapp:+919876501234');
+      expect(firstParams.get('From')).toBe('whatsapp:+18316037224');
+      expect(firstParams.get('ContentSid')).toBe('HXa47ac9606e14a9fee50047f4c34ca7fa');
+
+      // Challenge token cannot bypass requireUserAuth
+      const bypass = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${sendRes.body.challengeToken}`);
+      expect(bypass.status).toBe(401);
+
+      // Resend can switch cleanly to SMS
+      const smsResend = await request(app)
+        .post('/api/v1/auth/resend-otp')
+        .send({ challengeToken: sendRes.body.challengeToken, channel: 'sms' });
+      expect(smsResend.status).toBe(200);
+      expect(smsResend.body.channel).toBe('sms');
+
+      // Complete login with the generated 6-digit OTP
+      const verifyRes = await request(app)
+        .post('/api/v1/auth/verify-otp')
+        .send({ challengeToken: smsResend.body.challengeToken, code: lastSentOtp });
+      expect(verifyRes.status).toBe(200);
+      expect(verifyRes.body.mfaRequired).toBe(false);
+      expect(verifyRes.body.token).toBeDefined();
+      expect(verifyRes.body.user.email).toBe('owner@novatech.io');
+      expect(verifyRes.body.activeOrganizationId).toBe(novaOrgId);
+    });
+
+    it('completes passwordless Email OTP login via Supabase Auth', async () => {
+      process.env.SUPABASE_URL = 'https://demo-project.supabase.co';
+      process.env.SUPABASE_ANON_KEY = 'anon_key_test';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'service_role_key_test';
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input);
+        const method = init?.method || 'GET';
+        if (method === 'POST' && url.endsWith('/auth/v1/admin/users')) {
+          return new Response(JSON.stringify({ id: '99999999-9999-4999-a999-999999999955', email: 'owner@novatech.io' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (method === 'POST' && url.endsWith('/auth/v1/otp')) {
+          return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && url.endsWith('/auth/v1/verify')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          if (parsed.type === 'email' && parsed.token === '789012') {
+            return new Response(
+              JSON.stringify({ user: { id: '99999999-9999-4999-a999-999999999955', email: parsed.email } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(JSON.stringify({ msg: 'Token has expired or is invalid' }), { status: 403 });
+        }
+        throw new Error(`Unexpected Supabase Email OTP fetch: ${method} ${url}`);
+      });
+
+      const sendRes = await request(app)
+        .post('/api/v1/auth/email/send-otp')
+        .send({ email: 'owner@novatech.io', orgCode: novaOrgCode });
+      expect(sendRes.status).toBe(200);
+      expect(sendRes.body.channel).toBe('email');
+      expect(sendRes.body.maskedDestination).toContain('@novatech.io');
+
+      const badVerify = await request(app)
+        .post('/api/v1/auth/verify-otp')
+        .send({ challengeToken: sendRes.body.challengeToken, code: '000000' });
+      expect(badVerify.status).toBe(401);
+
+      const goodVerify = await request(app)
+        .post('/api/v1/auth/verify-otp')
+        .send({ challengeToken: sendRes.body.challengeToken, code: '789012' });
+      expect(goodVerify.status).toBe(200);
+      expect(goodVerify.body.mfaRequired).toBe(false);
+      expect(goodVerify.body.token).toBeDefined();
+      expect(goodVerify.body.user.email).toBe('owner@novatech.io');
     });
   });
 });

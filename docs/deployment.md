@@ -28,9 +28,12 @@ Configure the following environment variables in `.env` or your Coolify service 
 | `SUPABASE_VISIT_PHOTOS_BUCKET` | Private bucket for client visit proof photos (default: `visit-photos`) |
 | `TWILIO_ACCOUNT_SID` | Twilio Account SID (`AC...`) |
 | `TWILIO_AUTH_TOKEN` | Twilio Auth Token |
-| `TWILIO_VERIFY_SERVICE_SID` | Twilio Verify v2 Service SID (`VA...`, recommended) |
-| `TWILIO_FROM_NUMBER` | Fallback Twilio SMS sender number (used only if `TWILIO_VERIFY_SERVICE_SID` is unset) |
-| `REQUIRE_TWILIO_MFA` | Set `true` in production to enforce Twilio SMS 2FA fail-closed |
+| `TWILIO_WHATSAPP_FROM` | Approved Twilio WhatsApp Business sender (e.g. `whatsapp:+18316037224`) |
+| `TWILIO_WHATSAPP_CONTENT_SID` | Approved Meta `whatsapp/authentication` Content Template SID (`HX...`) |
+| `TWILIO_VERIFY_SERVICE_SID` | Optional Twilio Verify v2 Service SID (`VA...`) |
+| `TWILIO_FROM_NUMBER` | Twilio SMS fallback sender number (`+1...`) |
+| `TWILIO_DEFAULT_CHANNEL` | Default OTP delivery channel (`whatsapp` or `sms`) |
+| `REQUIRE_TWILIO_MFA` | Set `true` in production to enforce Twilio 2FA fail-closed |
 | `PREAPPROVED_ORG_ADMIN_EMAILS` | Optional comma-separated bootstrap allowlist for initial org admin emails |
 
 Apply SQL migrations `database/migrations/001_initial_schema.sql` through `005_secure_auth_supabase_twilio.sql` in your Supabase SQL Editor (or via `psql`) before starting the API against Supabase Postgres.

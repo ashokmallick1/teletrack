@@ -3,7 +3,8 @@ import {
   UserProfile,
   OrganizationMembership,
   Organization,
-  AuthLoginResponse
+  AuthLoginResponse,
+  OtpChannel
 } from '@teletrack/shared-types';
 import { TeleTrackApiClient } from '@teletrack/api-client';
 
@@ -26,9 +27,14 @@ interface AuthContextType {
   token: string | null;
   client: TeleTrackApiClient;
   isLoading: boolean;
-  login: (email: string, password: string, orgCode?: string) => Promise<AuthLoginResponse>;
+  login: (email: string, password: string, orgCode?: string, channel?: 'whatsapp' | 'sms') => Promise<AuthLoginResponse>;
+  sendWhatsAppLoginOtp: (phone: string, orgCode?: string, channel?: 'whatsapp' | 'sms') => Promise<AuthLoginResponse>;
+  sendEmailLoginOtp: (email: string, orgCode?: string) => Promise<AuthLoginResponse>;
   verifyLoginOtp: (challengeToken: string, code: string) => Promise<AuthLoginResponse>;
-  resendLoginOtp: (challengeToken: string) => Promise<{ challengeToken: string; maskedPhone: string; expiresInSeconds: number }>;
+  resendLoginOtp: (
+    challengeToken: string,
+    channel?: OtpChannel
+  ) => Promise<{ challengeToken: string; channel: OtpChannel; maskedPhone?: string; maskedDestination?: string; expiresInSeconds: number }>;
   register: (payload: RegisterOrgPayload) => Promise<{ orgCode: string; organization?: Organization }>;
   logout: () => void;
   switchOrganization: (orgId: string) => Promise<void>;
@@ -183,14 +189,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [token, loadUserData]);
 
   const login = useCallback(
-    async (email: string, password: string, orgCode?: string): Promise<AuthLoginResponse> => {
+    async (
+      email: string,
+      password: string,
+      orgCode?: string,
+      channel?: 'whatsapp' | 'sms'
+    ): Promise<AuthLoginResponse> => {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email,
           password,
-          ...(orgCode && orgCode.trim() ? { orgCode: orgCode.trim() } : {})
+          ...(orgCode && orgCode.trim() ? { orgCode: orgCode.trim() } : {}),
+          ...(channel ? { channel } : {})
         })
       });
       if (!res.ok) {
@@ -206,6 +218,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [completeSession]
   );
 
+  const sendWhatsAppLoginOtp = useCallback(
+    async (phone: string, orgCode?: string, channel: 'whatsapp' | 'sms' = 'whatsapp') => {
+      return client.sendWhatsAppLoginOtp(phone, orgCode, channel);
+    },
+    [client]
+  );
+
+  const sendEmailLoginOtp = useCallback(
+    async (email: string, orgCode?: string) => {
+      return client.sendEmailLoginOtp(email, orgCode);
+    },
+    [client]
+  );
+
   const verifyLoginOtp = useCallback(
     async (challengeToken: string, code: string): Promise<AuthLoginResponse> => {
       const data = await client.verifyLoginOtp(challengeToken, code);
@@ -216,8 +242,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const resendLoginOtp = useCallback(
-    async (challengeToken: string) => {
-      return client.resendLoginOtp(challengeToken);
+    async (challengeToken: string, channel?: OtpChannel) => {
+      return client.resendLoginOtp(challengeToken, channel);
     },
     [client]
   );
@@ -282,6 +308,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       client,
       isLoading,
       login,
+      sendWhatsAppLoginOtp,
+      sendEmailLoginOtp,
       verifyLoginOtp,
       resendLoginOtp,
       register,
@@ -300,6 +328,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       client,
       isLoading,
       login,
+      sendWhatsAppLoginOtp,
+      sendEmailLoginOtp,
       verifyLoginOtp,
       resendLoginOtp,
       register,

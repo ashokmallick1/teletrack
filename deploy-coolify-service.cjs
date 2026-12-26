@@ -105,7 +105,10 @@ async function main() {
       - TWILIO_ACCOUNT_SID=${process.env.TWILIO_ACCOUNT_SID || ''}
       - TWILIO_AUTH_TOKEN=${process.env.TWILIO_AUTH_TOKEN || ''}
       - TWILIO_VERIFY_SERVICE_SID=${process.env.TWILIO_VERIFY_SERVICE_SID || ''}
+      - TWILIO_WHATSAPP_FROM=${process.env.TWILIO_WHATSAPP_FROM || ''}
+      - TWILIO_WHATSAPP_CONTENT_SID=${process.env.TWILIO_WHATSAPP_CONTENT_SID || ''}
       - TWILIO_FROM_NUMBER=${process.env.TWILIO_FROM_NUMBER || ''}
+      - TWILIO_DEFAULT_CHANNEL=${process.env.TWILIO_DEFAULT_CHANNEL || 'whatsapp'}
       - REQUIRE_TWILIO_MFA=${process.env.REQUIRE_TWILIO_MFA || 'false'}
       - PREAPPROVED_ORG_ADMIN_EMAILS=${process.env.PREAPPROVED_ORG_ADMIN_EMAILS || ''}
       - CORS_ORIGINS=${corsOrigins}

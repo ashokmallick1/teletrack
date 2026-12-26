@@ -279,6 +279,16 @@ export function normalizeE164Phone(raw: string | undefined | null): string | nul
 }
 
 /**
+ * Mask email addresses while keeping first/last character of local part and domain.
+ */
+export function maskEmailAddress(raw: string): string {
+  if (!raw || !raw.includes('@')) return '***';
+  const [local, domain] = raw.trim().toLowerCase().split('@');
+  if (local.length <= 2) return `${local[0] || '*'}*@${domain}`;
+  return `${local[0]}${'*'.repeat(Math.min(5, local.length - 2))}${local[local.length - 1]}@${domain}`;
+}
+
+/**
  * Check whether an email is bootstrapped via PREAPPROVED_ORG_ADMIN_EMAILS env var.
  */
 export function isEnvPreapprovedOrgEmail(email: string): boolean {

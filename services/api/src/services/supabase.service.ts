@@ -254,6 +254,92 @@ export async function verifySupabaseAccessToken(
   }
 }
 
+export function isSupabaseEmailOtpEnabled(): boolean {
+  const { url, anonKey, serviceRoleKey } = getSupabaseConfig();
+  return Boolean(url && (anonKey || serviceRoleKey));
+}
+
+export async function sendSupabaseEmailOtp(
+  email: string
+): Promise<{ ok: boolean; error?: string }> {
+  const { url, anonKey, serviceRoleKey } = getSupabaseConfig();
+  const apiKey = anonKey || serviceRoleKey;
+  if (!url || !apiKey) {
+    return { ok: false, error: 'Supabase Email OTP is not configured' };
+  }
+
+  try {
+    const res = await fetch(`${url}/auth/v1/otp`, {
+      method: 'POST',
+      headers: {
+        apikey: apiKey,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        email: email.toLowerCase().trim(),
+        create_user: false
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (res.ok) {
+      return { ok: true };
+    }
+    const data = await safeJson(res);
+    return {
+      ok: false,
+      error: String(data?.msg || data?.message || data?.error_description || `Email OTP send failed (${res.status})`)
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Supabase Email OTP request failed' };
+  }
+}
+
+export async function verifySupabaseEmailOtp(
+  email: string,
+  code: string
+): Promise<{ ok: boolean; userId?: string; email?: string; error?: string }> {
+  const { url, anonKey, serviceRoleKey } = getSupabaseConfig();
+  const apiKey = anonKey || serviceRoleKey;
+  if (!url || !apiKey) {
+    return { ok: false, error: 'Supabase Email OTP is not configured' };
+  }
+
+  const cleanCode = (code || '').trim();
+  if (!/^\d{4,10}$/.test(cleanCode)) {
+    return { ok: false, error: 'Email verification code must be 4 to 10 digits' };
+  }
+
+  try {
+    const res = await fetch(`${url}/auth/v1/verify`, {
+      method: 'POST',
+      headers: {
+        apikey: apiKey,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        email: email.toLowerCase().trim(),
+        token: cleanCode,
+        type: 'email'
+      }),
+      signal: AbortSignal.timeout(15000)
+    });
+    const data = await safeJson(res);
+    if (res.ok && data?.user?.id) {
+      return {
+        ok: true,
+        userId: String(data.user.id),
+        email: String(data.user.email || email).toLowerCase()
+      };
+    }
+    return {
+      ok: false,
+      error: String(data?.msg || data?.message || data?.error_description || 'Invalid or expired email verification code')
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Supabase Email OTP verification failed' };
+  }
+}
+
 export async function ensureSupabasePrivateBucket(bucket: string): Promise<boolean> {
   const { url, serviceRoleKey } = getSupabaseConfig();
   if (!url || !serviceRoleKey) return false;

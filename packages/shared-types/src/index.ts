@@ -86,10 +86,16 @@ export interface OrgAuthorization {
   createdAt: string;
 }
 
+export type OtpChannel = 'whatsapp' | 'sms' | 'email';
+
 export interface AuthCapabilities {
   supabaseAuthEnabled: boolean;
   supabaseStorageEnabled: boolean;
   twilioMfaEnabled: boolean;
+  twilioWhatsappEnabled: boolean;
+  twilioSmsEnabled: boolean;
+  emailOtpEnabled: boolean;
+  defaultOtpChannel: OtpChannel;
   allowlistRequired: boolean;
 }
 
@@ -100,7 +106,9 @@ export interface AuthLoginResponse {
   memberships?: OrganizationMembership[];
   activeOrganizationId?: string;
   challengeToken?: string;
+  channel?: OtpChannel;
   maskedPhone?: string;
+  maskedDestination?: string;
   expiresInSeconds?: number;
 }
 

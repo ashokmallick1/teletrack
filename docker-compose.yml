@@ -14,6 +14,7 @@ services:
       - ./database/migrations/003_rls_hardening.sql:/docker-entrypoint-initdb.d/003_rls_hardening.sql:ro
       - ./database/migrations/004_postgres_adapter_alignment.sql:/docker-entrypoint-initdb.d/004_postgres_adapter_alignment.sql:ro
       - ./database/migrations/005_secure_auth_supabase_twilio.sql:/docker-entrypoint-initdb.d/005_secure_auth_supabase_twilio.sql:ro
+      - ./database/migrations/006_whatsapp_email_otp_login.sql:/docker-entrypoint-initdb.d/006_whatsapp_email_otp_login.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teletrack_user} -d ${POSTGRES_DB:-teletrack_db}"]
       interval: 10s
@@ -46,7 +47,10 @@ services:
       TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
       TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
       TWILIO_VERIFY_SERVICE_SID: ${TWILIO_VERIFY_SERVICE_SID:-}
+      TWILIO_WHATSAPP_FROM: ${TWILIO_WHATSAPP_FROM:-}
+      TWILIO_WHATSAPP_CONTENT_SID: ${TWILIO_WHATSAPP_CONTENT_SID:-}
       TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      TWILIO_DEFAULT_CHANNEL: ${TWILIO_DEFAULT_CHANNEL:-whatsapp}
       REQUIRE_TWILIO_MFA: ${REQUIRE_TWILIO_MFA:-false}
       PREAPPROVED_ORG_ADMIN_EMAILS: ${PREAPPROVED_ORG_ADMIN_EMAILS:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3100}

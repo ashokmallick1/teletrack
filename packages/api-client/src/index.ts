@@ -46,7 +46,8 @@ import {
   CreateClientVisitRequest,
   OrgAuthorization,
   AuthCapabilities,
-  AuthLoginResponse
+  AuthLoginResponse,
+  OtpChannel
 } from '@teletrack/shared-types';
 
 export interface ApiClientOptions {
@@ -144,6 +145,7 @@ export class TeleTrackApiClient {
     organizationName?: string;
     maskedPhone?: string;
     otpRequired: boolean;
+    defaultChannel?: 'whatsapp' | 'sms';
     expiresAt?: string;
     message?: string;
   }> {
@@ -153,14 +155,44 @@ export class TeleTrackApiClient {
     });
   }
 
-  async sendSignupOtp(email: string, phone?: string): Promise<{
+  async sendSignupOtp(
+    email: string,
+    phone?: string,
+    channel?: 'whatsapp' | 'sms'
+  ): Promise<{
     challengeId: string;
+    channel: 'whatsapp' | 'sms';
     maskedPhone: string;
     expiresInSeconds: number;
   }> {
     return this.request('/api/v1/auth/signup/send-otp', {
       method: 'POST',
-      body: JSON.stringify({ email, ...(phone ? { phone } : {}) })
+      body: JSON.stringify({ email, ...(phone ? { phone } : {}), ...(channel ? { channel } : {}) })
+    });
+  }
+
+  async sendWhatsAppLoginOtp(
+    phone: string,
+    orgCode?: string,
+    channel: 'whatsapp' | 'sms' = 'whatsapp'
+  ): Promise<AuthLoginResponse> {
+    return this.request('/api/v1/auth/whatsapp/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({
+        phone,
+        channel,
+        ...(orgCode && orgCode.trim() ? { orgCode: orgCode.trim() } : {})
+      })
+    });
+  }
+
+  async sendEmailLoginOtp(email: string, orgCode?: string): Promise<AuthLoginResponse> {
+    return this.request('/api/v1/auth/email/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({
+        email,
+        ...(orgCode && orgCode.trim() ? { orgCode: orgCode.trim() } : {})
+      })
     });
   }
 
@@ -171,14 +203,19 @@ export class TeleTrackApiClient {
     });
   }
 
-  async resendLoginOtp(challengeToken: string): Promise<{
+  async resendLoginOtp(
+    challengeToken: string,
+    channel?: OtpChannel
+  ): Promise<{
     challengeToken: string;
-    maskedPhone: string;
+    channel: OtpChannel;
+    maskedPhone?: string;
+    maskedDestination?: string;
     expiresInSeconds: number;
   }> {
     return this.request('/api/v1/auth/resend-otp', {
       method: 'POST',
-      body: JSON.stringify({ challengeToken })
+      body: JSON.stringify({ challengeToken, ...(channel ? { channel } : {}) })
     });
   }
 

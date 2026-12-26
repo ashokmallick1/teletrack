@@ -194,7 +194,8 @@ function mapOtpChallenge(r: any): OtpChallengeRecord {
     email: r.email,
     phone: r.phone,
     organizationId: r.organization_id ?? undefined,
-    provider: r.provider || 'TWILIO_VERIFY',
+    provider: r.provider || 'TWILIO_WHATSAPP',
+    channel: (r.channel as 'whatsapp' | 'sms' | 'email') || 'whatsapp',
     codeHash: r.code_hash ?? undefined,
     attempts: Number(r.attempts ?? 0),
     maxAttempts: Number(r.max_attempts ?? 5),
@@ -458,6 +459,21 @@ export class PostgresDatabase implements IDatabase {
     return res.rows[0] ? mapProfile(res.rows[0], true) : null;
   }
 
+  async findProfileByPhone(phone: string): Promise<(UserProfile & { passwordHash?: string }) | null> {
+    const clean = phone.trim();
+    const digits = clean.replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+    const res = await this.pool.query(
+      `SELECT * FROM profiles
+       WHERE phone = $1
+          OR REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g') = $2
+          OR ($3 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $3)
+       LIMIT 1`,
+      [clean, digits, last10.length === 10 ? last10 : '']
+    );
+    return res.rows[0] ? mapProfile(res.rows[0], true) : null;
+  }
+
   async findProfileById(id: string): Promise<UserProfile | null> {
     const res = await this.pool.query('SELECT * FROM profiles WHERE id = $1 LIMIT 1', [id]);
     return res.rows[0] ? mapProfile(res.rows[0], false) : null;
@@ -582,18 +598,19 @@ export class PostgresDatabase implements IDatabase {
   }
 
   async createOtpChallenge(data: {
-    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'LOGIN_OTP' | 'PHONE_VERIFY';
     userId?: string;
     email: string;
     phone: string;
     organizationId?: string;
     provider: string;
+    channel?: 'whatsapp' | 'sms' | 'email';
     codeHash?: string;
     expiresAt: Date;
   }): Promise<OtpChallengeRecord> {
     const res = await this.pool.query(
-      `INSERT INTO auth_otp_challenges (purpose, user_id, email, phone, organization_id, provider, code_hash, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      `INSERT INTO auth_otp_challenges (purpose, user_id, email, phone, organization_id, provider, channel, code_hash, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
        RETURNING *`,
       [
         data.purpose,
@@ -602,6 +619,7 @@ export class PostgresDatabase implements IDatabase {
         data.phone,
         data.organizationId ?? null,
         data.provider,
+        data.channel || 'whatsapp',
         data.codeHash ?? null,
         data.expiresAt.toISOString()
       ]
@@ -626,10 +644,22 @@ export class PostgresDatabase implements IDatabase {
     await this.pool.query('UPDATE auth_otp_challenges SET consumed_at = NOW() WHERE id = $1', [challengeId]);
   }
 
-  async updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void> {
+  async updateOtpChallengeCodeHash(
+    challengeId: string,
+    codeHash: string | undefined,
+    expiresAt: Date,
+    provider?: string,
+    channel?: 'whatsapp' | 'sms' | 'email'
+  ): Promise<void> {
     await this.pool.query(
-      'UPDATE auth_otp_challenges SET code_hash = $1, expires_at = $2, attempts = 0 WHERE id = $3',
-      [codeHash ?? null, expiresAt.toISOString(), challengeId]
+      `UPDATE auth_otp_challenges
+       SET code_hash = $1,
+           expires_at = $2,
+           provider = COALESCE($3, provider),
+           channel = COALESCE($4, channel),
+           attempts = 0
+       WHERE id = $5`,
+      [codeHash ?? null, expiresAt.toISOString(), provider ?? null, channel ?? null, challengeId]
     );
   }
 

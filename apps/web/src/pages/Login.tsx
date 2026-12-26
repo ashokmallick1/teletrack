@@ -1,42 +1,137 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { PhoneCall, AlertCircle, ShieldCheck, ArrowLeft, RefreshCw, KeyRound } from 'lucide-react';
+import {
+  PhoneCall,
+  AlertCircle,
+  ShieldCheck,
+  ArrowLeft,
+  RefreshCw,
+  KeyRound,
+  Mail,
+  MessageSquare,
+  Lock
+} from 'lucide-react';
+import { AuthCapabilities, OtpChannel } from '@teletrack/shared-types';
+
+type LoginMode = 'password' | 'email_otp' | 'whatsapp';
 
 export const Login: React.FC = () => {
-  const { login, verifyLoginOtp, resendLoginOtp } = useAuth();
+  const { login, sendWhatsAppLoginOtp, sendEmailLoginOtp, verifyLoginOtp, resendLoginOtp, client } =
+    useAuth();
   const navigate = useNavigate();
+
+  const [capabilities, setCapabilities] = useState<AuthCapabilities | null>(null);
+  const [loginMode, setLoginMode] = useState<LoginMode>('password');
 
   const [orgCode, setOrgCode] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [phone, setPhone] = useState('');
+  const [preferredPhoneChannel, setPreferredPhoneChannel] = useState<'whatsapp' | 'sms'>('whatsapp');
+
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Step 2: Twilio SMS 2FA state
+  // Step 2: OTP / 2FA verification state (shared across Email OTP, WhatsApp OTP, and 2FA)
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
-  const [maskedPhone, setMaskedPhone] = useState<string>('');
+  const [otpChannel, setOtpChannel] = useState<OtpChannel>('whatsapp');
+  const [maskedDestination, setMaskedDestination] = useState<string>('');
   const [otpCode, setOtpCode] = useState('');
   const [resending, setResending] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  useEffect(() => {
+    client
+      .getAuthConfig()
+      .then(cfg => {
+        setCapabilities(cfg);
+        if (cfg.defaultOtpChannel === 'sms') {
+          setPreferredPhoneChannel('sms');
+        }
+      })
+      .catch(() => {
+        // non-fatal
+      });
+  }, [client]);
+
+  const enterOtpStep = (res: {
+    challengeToken?: string;
+    channel?: OtpChannel;
+    maskedDestination?: string;
+    maskedPhone?: string;
+  }) => {
+    const ch: OtpChannel = res.channel || 'whatsapp';
+    setMfaChallengeToken(res.challengeToken || null);
+    setOtpChannel(ch);
+    setMaskedDestination(res.maskedDestination || res.maskedPhone || 'your registered contact');
+    setOtpCode('');
+    setInfo(
+      ch === 'email'
+        ? 'Enter the 6-digit login code sent to your email inbox.'
+        : ch === 'whatsapp'
+        ? 'Enter the 6-digit verification code sent to your WhatsApp via Twilio.'
+        : 'Enter the 6-digit SMS verification code sent via Twilio.'
+    );
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfo(null);
     setLoading(true);
     try {
-      const result = await login(email.trim(), password, orgCode.trim() || undefined);
+      const result = await login(
+        email.trim(),
+        password,
+        orgCode.trim() || undefined,
+        preferredPhoneChannel
+      );
       if (result.mfaRequired && result.challengeToken) {
-        setMfaChallengeToken(result.challengeToken);
-        setMaskedPhone(result.maskedPhone || 'your registered mobile');
-        setOtpCode('');
-        setInfo('Enter the 6-digit SMS verification code sent via Twilio.');
+        enterOtpStep(result);
       } else {
         navigate('/');
       }
     } catch (err: any) {
       setError(err.message || 'Login failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleEmailOtpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const result = await sendEmailLoginOtp(email.trim(), orgCode.trim() || undefined);
+      if (result.challengeToken) {
+        enterOtpStep(result);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to send email login code');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleWhatsAppSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const result = await sendWhatsAppLoginOtp(
+        phone.trim(),
+        orgCode.trim() || undefined,
+        preferredPhoneChannel
+      );
+      if (result.challengeToken) {
+        enterOtpStep(result);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to send WhatsApp verification code');
     } finally {
       setLoading(false);
     }
@@ -58,16 +153,24 @@ export const Login: React.FC = () => {
     }
   };
 
-  const handleResendOtp = async () => {
+  const handleResendOtp = async (overrideChannel?: OtpChannel) => {
     if (!mfaChallengeToken) return;
     setError(null);
     setInfo(null);
     setResending(true);
     try {
-      const res = await resendLoginOtp(mfaChallengeToken);
+      const target = overrideChannel || otpChannel;
+      const res = await resendLoginOtp(mfaChallengeToken, target);
       setMfaChallengeToken(res.challengeToken);
-      setMaskedPhone(res.maskedPhone || maskedPhone);
-      setInfo('A fresh verification code has been sent to your mobile.');
+      setOtpChannel(res.channel || target);
+      setMaskedDestination(res.maskedDestination || res.maskedPhone || maskedDestination);
+      setInfo(
+        (res.channel || target) === 'email'
+          ? 'A fresh login code has been sent to your email.'
+          : (res.channel || target) === 'whatsapp'
+          ? 'A fresh verification code has been sent to your WhatsApp.'
+          : 'A fresh verification code has been sent via SMS.'
+      );
     } catch (err: any) {
       setError(err.message || 'Failed to resend code');
     } finally {
@@ -84,6 +187,13 @@ export const Login: React.FC = () => {
     setPassword('');
   };
 
+  const channelLabel =
+    otpChannel === 'whatsapp'
+      ? 'WhatsApp Verification (Twilio)'
+      : otpChannel === 'email'
+      ? 'Email Login Verification'
+      : 'SMS Verification (Twilio)';
+
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
@@ -98,6 +208,60 @@ export const Login: React.FC = () => {
 
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white py-8 px-6 shadow-xl rounded-2xl sm:px-10 border border-slate-100">
+          {/* Login Mode Tabs */}
+          {!mfaChallengeToken && (
+            <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl mb-5 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginMode('password');
+                  setError(null);
+                  setInfo(null);
+                }}
+                className={`flex items-center justify-center gap-1 py-2 px-2 rounded-lg transition ${
+                  loginMode === 'password'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Password</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginMode('email_otp');
+                  setError(null);
+                  setInfo(null);
+                }}
+                className={`flex items-center justify-center gap-1 py-2 px-2 rounded-lg transition ${
+                  loginMode === 'email_otp'
+                    ? 'bg-white text-blue-700 shadow-sm'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>Email OTP</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoginMode('whatsapp');
+                  setError(null);
+                  setInfo(null);
+                }}
+                className={`flex items-center justify-center gap-1 py-2 px-2 rounded-lg transition ${
+                  loginMode === 'whatsapp'
+                    ? 'bg-white text-emerald-700 shadow-sm'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+                <span>WhatsApp</span>
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="mb-4 rounded-xl bg-rose-50 p-3.5 text-sm text-rose-700 flex items-center gap-2 border border-rose-200">
               <AlertCircle className="h-5 w-5 shrink-0" />
@@ -115,18 +279,36 @@ export const Login: React.FC = () => {
           {mfaChallengeToken ? (
             <form className="space-y-5" onSubmit={handleVerifyOtp}>
               <div className="text-center space-y-1">
-                <div className="inline-flex items-center justify-center h-11 w-11 rounded-full bg-indigo-50 text-indigo-600 mb-1">
-                  <ShieldCheck className="h-6 w-6" />
+                <div
+                  className={`inline-flex items-center justify-center h-11 w-11 rounded-full mb-1 ${
+                    otpChannel === 'whatsapp'
+                      ? 'bg-emerald-50 text-emerald-600'
+                      : otpChannel === 'email'
+                      ? 'bg-blue-50 text-blue-600'
+                      : 'bg-indigo-50 text-indigo-600'
+                  }`}
+                >
+                  {otpChannel === 'whatsapp' ? (
+                    <MessageSquare className="h-6 w-6" />
+                  ) : otpChannel === 'email' ? (
+                    <Mail className="h-6 w-6" />
+                  ) : (
+                    <ShieldCheck className="h-6 w-6" />
+                  )}
                 </div>
-                <h3 className="text-lg font-bold text-slate-900">Twilio Two-Factor Verification</h3>
+                <h3 className="text-lg font-bold text-slate-900">{channelLabel}</h3>
                 <p className="text-xs text-slate-500">
-                  Enter the SMS verification code sent to <strong className="font-mono text-slate-700">{maskedPhone}</strong>
+                  Enter the verification code sent to{' '}
+                  <strong className="font-mono text-slate-700">{maskedDestination}</strong>
                 </p>
               </div>
 
               <div>
-                <label htmlFor="login-otp" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
-                  6-Digit SMS Code
+                <label
+                  htmlFor="login-otp"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  6-Digit Verification Code
                 </label>
                 <input
                   id="login-otp"
@@ -150,7 +332,7 @@ export const Login: React.FC = () => {
                 {loading ? 'Verifying Code...' : 'Verify & Sign In'}
               </button>
 
-              <div className="flex items-center justify-between pt-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs">
                 <button
                   type="button"
                   onClick={() => {
@@ -162,23 +344,48 @@ export const Login: React.FC = () => {
                   className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-800 font-medium"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
-                  <span>Back to Login</span>
+                  <span>Back</span>
                 </button>
-                <button
-                  type="button"
-                  disabled={resending}
-                  onClick={handleResendOtp}
-                  className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-semibold disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
-                  <span>{resending ? 'Sending...' : 'Resend Code'}</span>
-                </button>
+                <div className="flex items-center gap-3">
+                  {otpChannel === 'whatsapp' && capabilities?.twilioSmsEnabled && (
+                    <button
+                      type="button"
+                      disabled={resending}
+                      onClick={() => handleResendOtp('sms')}
+                      className="text-indigo-600 hover:text-indigo-800 font-semibold disabled:opacity-50"
+                    >
+                      Send via SMS instead
+                    </button>
+                  )}
+                  {otpChannel === 'sms' && capabilities?.twilioWhatsappEnabled && (
+                    <button
+                      type="button"
+                      disabled={resending}
+                      onClick={() => handleResendOtp('whatsapp')}
+                      className="text-emerald-600 hover:text-emerald-800 font-semibold disabled:opacity-50"
+                    >
+                      Send via WhatsApp
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={resending}
+                    onClick={() => handleResendOtp()}
+                    className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-800 font-semibold disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${resending ? 'animate-spin' : ''}`} />
+                    <span>{resending ? 'Sending...' : 'Resend'}</span>
+                  </button>
+                </div>
               </div>
             </form>
-          ) : (
-            <form className="space-y-4" onSubmit={handleSubmit}>
+          ) : loginMode === 'password' ? (
+            <form className="space-y-4" onSubmit={handlePasswordSubmit}>
               <div>
-                <label htmlFor="login-org-code" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                <label
+                  htmlFor="login-org-code"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
                   Organization ID <span className="text-slate-400 font-normal normal-case">(Optional)</span>
                 </label>
                 <div className="relative mt-1">
@@ -188,14 +395,17 @@ export const Login: React.FC = () => {
                     type="text"
                     value={orgCode}
                     onChange={e => setOrgCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. ORG-ACME-3301"
+                    placeholder="e.g. ORG-ACME-3333"
                     className="block w-full rounded-lg border border-slate-300 pl-9 pr-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="login-email" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                <label
+                  htmlFor="login-email"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
                   Work Email or User ID
                 </label>
                 <input
@@ -211,7 +421,10 @@ export const Login: React.FC = () => {
               </div>
 
               <div>
-                <label htmlFor="login-password" className="block text-xs font-semibold uppercase tracking-wider text-slate-700">
+                <label
+                  htmlFor="login-password"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
                   Password
                 </label>
                 <input
@@ -234,10 +447,150 @@ export const Login: React.FC = () => {
                 {loading ? 'Authenticating...' : 'Sign in to Dashboard'}
               </button>
             </form>
+          ) : loginMode === 'email_otp' ? (
+            <form className="space-y-4" onSubmit={handleEmailOtpSubmit}>
+              <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-100 text-xs text-slate-700">
+                Sign in without a password using a 6-digit verification code emailed to your registered work address.
+              </div>
+
+              <div>
+                <label
+                  htmlFor="email-otp-org"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Organization ID <span className="text-slate-400 font-normal normal-case">(Optional)</span>
+                </label>
+                <div className="relative mt-1">
+                  <KeyRound className="h-4 w-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="email-otp-org"
+                    type="text"
+                    value={orgCode}
+                    onChange={e => setOrgCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. ORG-ACME-3333"
+                    className="block w-full rounded-lg border border-slate-300 pl-9 pr-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="email-otp-address"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Registered Work Email
+                </label>
+                <input
+                  id="email-otp-address"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  value={email}
+                  onChange={e => setEmail(e.target.value)}
+                  placeholder="name@company.com"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 rounded-lg shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition"
+              >
+                <Mail className="h-4 w-4" />
+                <span>{loading ? 'Sending Email Code...' : 'Send Email Login Code'}</span>
+              </button>
+            </form>
+          ) : (
+            <form className="space-y-4" onSubmit={handleWhatsAppSubmit}>
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-xs text-emerald-900">
+                Receive an instant 6-digit login code on <strong>WhatsApp</strong> via Twilio (or switch to SMS) using your registered mobile number.
+              </div>
+
+              <div>
+                <label
+                  htmlFor="wa-org-code"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Organization ID <span className="text-slate-400 font-normal normal-case">(Optional)</span>
+                </label>
+                <div className="relative mt-1">
+                  <KeyRound className="h-4 w-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="wa-org-code"
+                    type="text"
+                    value={orgCode}
+                    onChange={e => setOrgCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. ORG-ACME-3333"
+                    className="block w-full rounded-lg border border-slate-300 pl-9 pr-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="wa-phone"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Registered Mobile Number (WhatsApp)
+                </label>
+                <input
+                  id="wa-phone"
+                  type="tel"
+                  autoComplete="tel"
+                  required
+                  value={phone}
+                  onChange={e => setPhone(e.target.value)}
+                  placeholder="+919876543210"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                />
+              </div>
+
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500 font-medium">Deliver via:</span>
+                <button
+                  type="button"
+                  onClick={() => setPreferredPhoneChannel('whatsapp')}
+                  className={`px-2.5 py-1 rounded-lg font-semibold border transition ${
+                    preferredPhoneChannel === 'whatsapp'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  WhatsApp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreferredPhoneChannel('sms')}
+                  className={`px-2.5 py-1 rounded-lg font-semibold border transition ${
+                    preferredPhoneChannel === 'sms'
+                      ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  SMS
+                </button>
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full flex justify-center items-center gap-2 py-2.5 px-4 rounded-lg shadow-sm text-sm font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 transition"
+              >
+                <MessageSquare className="h-4 w-4" />
+                <span>
+                  {loading
+                    ? 'Sending Code...'
+                    : preferredPhoneChannel === 'whatsapp'
+                    ? 'Send WhatsApp Login OTP'
+                    : 'Send SMS Login OTP'}
+                </span>
+              </button>
+            </form>
           )}
 
           {/* Quick Demo Fill Buttons (only enabled in development / explicit env flag) */}
-          {showDemoAccounts && !mfaChallengeToken && (
+          {showDemoAccounts && !mfaChallengeToken && loginMode === 'password' && (
             <div className="mt-6 pt-6 border-t border-slate-100">
               <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2.5 text-center">
                 Dev Quick-Fill Accounts
@@ -245,21 +598,21 @@ export const Login: React.FC = () => {
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <button
                   type="button"
-                  onClick={() => fillDemoAccount('owner@acme.com', 'ORG-ACME-3301')}
+                  onClick={() => fillDemoAccount('owner@acme.com', 'ORG-ACME-3333')}
                   className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
                 >
                   Acme Owner
                 </button>
                 <button
                   type="button"
-                  onClick={() => fillDemoAccount('rahul@acme.com', 'ORG-ACME-3301')}
+                  onClick={() => fillDemoAccount('rahul@acme.com', 'ORG-ACME-3333')}
                   className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
                 >
                   Executive (Rahul)
                 </button>
                 <button
                   type="button"
-                  onClick={() => fillDemoAccount('owner@globalconnect.com', 'ORG-GLOB-3302')}
+                  onClick={() => fillDemoAccount('owner@globalconnect.com', 'ORG-GLOB-3333')}
                   className="p-2 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-700 font-medium transition text-left"
                 >
                   Org B (Isolated)

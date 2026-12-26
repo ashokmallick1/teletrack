@@ -52,12 +52,13 @@ import {
 
 export interface OtpChallengeRecord {
   id: string;
-  purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+  purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'LOGIN_OTP' | 'PHONE_VERIFY';
   userId?: string;
   email: string;
   phone: string;
   organizationId?: string;
   provider: string;
+  channel: 'whatsapp' | 'sms' | 'email';
   codeHash?: string;
   attempts: number;
   maxAttempts: number;
@@ -70,6 +71,7 @@ export interface IDatabase {
   // Profiles & Auth
   findProfileByEmail(email: string): Promise<(UserProfile & { passwordHash?: string }) | null>;
   findProfileByIdentifier(identifier: string): Promise<(UserProfile & { passwordHash?: string }) | null>;
+  findProfileByPhone(phone: string): Promise<(UserProfile & { passwordHash?: string }) | null>;
   findProfileById(id: string): Promise<UserProfile | null>;
   findProfileBySupabaseUserId(supabaseUserId: string): Promise<UserProfile | null>;
   createProfile(
@@ -96,19 +98,26 @@ export interface IDatabase {
   revokeOrgAuthorization(authId: string): Promise<boolean>;
 
   createOtpChallenge(data: {
-    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'LOGIN_OTP' | 'PHONE_VERIFY';
     userId?: string;
     email: string;
     phone: string;
     organizationId?: string;
     provider: string;
+    channel?: 'whatsapp' | 'sms' | 'email';
     codeHash?: string;
     expiresAt: Date;
   }): Promise<OtpChallengeRecord>;
   getOtpChallengeById(challengeId: string): Promise<OtpChallengeRecord | null>;
   incrementOtpChallengeAttempts(challengeId: string): Promise<number>;
   markOtpChallengeConsumed(challengeId: string): Promise<void>;
-  updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void>;
+  updateOtpChallengeCodeHash(
+    challengeId: string,
+    codeHash: string | undefined,
+    expiresAt: Date,
+    provider?: string,
+    channel?: 'whatsapp' | 'sms' | 'email'
+  ): Promise<void>;
 
   // Organizations & Memberships
   getUserMemberships(userId: string): Promise<OrganizationMembership[]>;

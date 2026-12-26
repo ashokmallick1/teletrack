@@ -8,26 +8,35 @@ import { validateBody } from '../middleware/validation';
 import {
   asyncHandler,
   generateOrgCode,
+  generateTempPassword,
   getJwtSecret,
   isEnvPreapprovedOrgEmail,
+  maskEmailAddress,
   normalizeE164Phone,
   stripPasswordHash
 } from '../utils/security';
 import {
   createSupabaseAuthUser,
   isSupabaseAuthEnabled,
+  isSupabaseEmailOtpEnabled,
   isSupabaseStorageEnabled,
-  signInSupabaseWithPassword
+  sendSupabaseEmailOtp,
+  signInSupabaseWithPassword,
+  verifySupabaseEmailOtp
 } from '../services/supabase.service';
 import {
   checkVerificationOtp,
+  getDefaultTwilioChannel,
   getTwilioConfig,
   isTwilioConfigured,
   isTwilioMfaRequired,
+  isTwilioSmsConfigured,
+  isTwilioWhatsappConfigured,
   maskPhone,
-  sendVerificationOtp
+  sendVerificationOtp,
+  TwilioChannel
 } from '../services/twilio.service';
-import { AuthCapabilities, UserProfile } from '@teletrack/shared-types';
+import { AuthCapabilities, OtpChannel, UserProfile } from '@teletrack/shared-types';
 
 export const authRouter = Router();
 
@@ -37,12 +46,25 @@ const checkOrgEmailSchema = z.object({
 
 const sendSignupOtpSchema = z.object({
   email: z.string().email().max(200),
-  phone: z.string().min(7).max(40).optional()
+  phone: z.string().min(7).max(40).optional(),
+  channel: z.enum(['whatsapp', 'sms']).optional()
 });
 
 const loginSchema = z.object({
   email: z.string().min(1).max(200),
   password: z.string().min(1).max(200),
+  orgCode: z.string().max(80).optional(),
+  channel: z.enum(['whatsapp', 'sms']).optional()
+});
+
+const whatsappLoginOtpSchema = z.object({
+  phone: z.string().min(7).max(40),
+  orgCode: z.string().max(80).optional(),
+  channel: z.enum(['whatsapp', 'sms']).default('whatsapp')
+});
+
+const emailLoginOtpSchema = z.object({
+  email: z.string().email().max(200),
   orgCode: z.string().max(80).optional()
 });
 
@@ -62,7 +84,8 @@ const verifyOtpSchema = z.object({
 });
 
 const resendOtpSchema = z.object({
-  challengeToken: z.string().min(10).max(2048)
+  challengeToken: z.string().min(10).max(2048),
+  channel: z.enum(['whatsapp', 'sms', 'email']).optional()
 });
 
 function sanitizeMemberships(memberships: any[]) {
@@ -72,7 +95,10 @@ function sanitizeMemberships(memberships: any[]) {
   }));
 }
 
-function signAccessToken(profile: Pick<UserProfile, 'id' | 'email' | 'fullName' | 'isSuperAdmin'>, mfaVerified: boolean): string {
+function signAccessToken(
+  profile: Pick<UserProfile, 'id' | 'email' | 'fullName' | 'isSuperAdmin'>,
+  mfaVerified: boolean
+): string {
   return jwt.sign(
     {
       sub: profile.id,
@@ -92,6 +118,7 @@ function signMfaChallengeToken(params: {
   email: string;
   challengeId: string;
   organizationId?: string;
+  channel: OtpChannel;
 }): string {
   return jwt.sign(
     {
@@ -99,10 +126,11 @@ function signMfaChallengeToken(params: {
       email: params.email,
       challengeId: params.challengeId,
       orgId: params.organizationId,
+      channel: params.channel,
       purpose: 'mfa_challenge'
     },
     getJwtSecret(),
-    { algorithm: 'HS256', expiresIn: '5m' }
+    { algorithm: 'HS256', expiresIn: '10m' }
   );
 }
 
@@ -118,7 +146,6 @@ export async function verifyUserPassword(
     if (supaRes.status === 400 || supaRes.status === 401) {
       return false;
     }
-    // Only fall back to local bcrypt hash if Supabase Auth is temporarily unreachable (5xx)
   }
 
   if (!profile.passwordHash) return false;
@@ -135,15 +162,48 @@ async function generateUniqueOrgCode(nameOrSlug: string): Promise<string> {
   return generateOrgCode(`${nameOrSlug}${Date.now()}`);
 }
 
+async function resolveTargetOrgForLogin(
+  profile: UserProfile,
+  memberships: any[],
+  orgCode?: string
+): Promise<{ activeOrganizationId?: string; status?: number; error?: string }> {
+  const db = getDatabase();
+  let activeOrganizationId: string | undefined = memberships.find(m => m.isActive)?.organizationId;
+
+  if (orgCode && String(orgCode).trim()) {
+    const targetOrg = await db.getOrganizationByCodeOrSlug(String(orgCode).trim());
+    if (!targetOrg) {
+      return {
+        status: 404,
+        error: `Organization ID "${String(orgCode).trim()}" was not found`
+      };
+    }
+    const matchedMembership = memberships.find(m => m.organizationId === targetOrg.id && m.isActive);
+    if (!matchedMembership && !profile.isSuperAdmin) {
+      return {
+        status: 403,
+        error: 'You do not have active access to this Organization ID'
+      };
+    }
+    activeOrganizationId = targetOrg.id;
+  }
+
+  return { activeOrganizationId };
+}
+
 /**
  * GET /api/v1/auth/config
- * Public auth capabilities so web/mobile clients know whether Supabase & Twilio 2FA are enabled.
+ * Public auth capabilities so web/mobile clients know which login channels are active.
  */
 authRouter.get('/config', (_req: Request, res: Response): void => {
   const capabilities: AuthCapabilities = {
     supabaseAuthEnabled: isSupabaseAuthEnabled(),
     supabaseStorageEnabled: isSupabaseStorageEnabled(),
     twilioMfaEnabled: isTwilioMfaRequired(),
+    twilioWhatsappEnabled: isTwilioWhatsappConfigured(),
+    twilioSmsEnabled: isTwilioSmsConfigured(),
+    emailOtpEnabled: isSupabaseEmailOtpEnabled(),
+    defaultOtpChannel: isTwilioConfigured() ? getDefaultTwilioChannel() : 'email',
     allowlistRequired: true
   };
   res.json(capabilities);
@@ -151,7 +211,6 @@ authRouter.get('/config', (_req: Request, res: Response): void => {
 
 /**
  * POST /api/v1/auth/check-org-email
- * Checks if an email is pre-approved by the platform Super Admin to create an organization.
  */
 authRouter.post(
   '/check-org-email',
@@ -166,7 +225,8 @@ authRouter.post(
         authorized: false,
         alreadyRegistered: true,
         otpRequired: isTwilioMfaRequired(),
-        message: 'This email is already registered. Please sign in with your Org ID and password.'
+        defaultChannel: getDefaultTwilioChannel(),
+        message: 'This email is already registered. Please sign in with your Org ID, Email, or WhatsApp.'
       });
       return;
     }
@@ -177,6 +237,7 @@ authRouter.post(
       res.json({
         authorized: false,
         otpRequired: isTwilioMfaRequired(),
+        defaultChannel: getDefaultTwilioChannel(),
         message:
           'This email is not authorized to register a new organization. Please request pre-approval from the TeleTrack Super Admin.'
       });
@@ -188,6 +249,7 @@ authRouter.post(
       organizationName: pendingAuth?.organizationName,
       maskedPhone: pendingAuth?.phone ? maskPhone(pendingAuth.phone) : undefined,
       otpRequired: isTwilioMfaRequired(),
+      defaultChannel: getDefaultTwilioChannel(),
       expiresAt: pendingAuth?.expiresAt
     });
   })
@@ -195,13 +257,14 @@ authRouter.post(
 
 /**
  * POST /api/v1/auth/signup/send-otp
- * Sends a Twilio SMS OTP to verify the pre-approved org admin's phone number before creating the org.
+ * Sends a Twilio WhatsApp (default) or SMS OTP to verify the pre-approved org admin's phone number.
  */
 authRouter.post(
   '/signup/send-otp',
   validateBody(sendSignupOtpSchema),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
     const cleanEmail = String(req.body.email).toLowerCase().trim();
+    const preferredChannel = req.body.channel as TwilioChannel | undefined;
     const db = getDatabase();
 
     const existing = await db.findProfileByEmail(cleanEmail);
@@ -233,16 +296,16 @@ authRouter.post(
     if (!isTwilioConfigured()) {
       res.status(503).json({
         error: 'Service Unavailable',
-        message: 'Twilio SMS verification is not configured on the server.'
+        message: 'Twilio verification is not configured on the server.'
       });
       return;
     }
 
-    const sendRes = await sendVerificationOtp(normalizedPhone, 'organization signup');
+    const sendRes = await sendVerificationOtp(normalizedPhone, 'organization signup', preferredChannel);
     if (!sendRes.ok || !sendRes.provider || !sendRes.normalizedPhone) {
       res.status(502).json({
         error: 'Bad Gateway',
-        message: sendRes.error || 'Failed to deliver SMS verification code via Twilio'
+        message: sendRes.error || 'Failed to deliver verification code via Twilio'
       });
       return;
     }
@@ -253,12 +316,14 @@ authRouter.post(
       email: cleanEmail,
       phone: sendRes.normalizedPhone,
       provider: sendRes.provider,
+      channel: sendRes.channel || 'whatsapp',
       codeHash: sendRes.codeHash,
       expiresAt
     });
 
     res.json({
       challengeId: challenge.id,
+      channel: sendRes.channel || 'whatsapp',
       maskedPhone: sendRes.maskedPhone,
       expiresInSeconds: 300
     });
@@ -267,8 +332,6 @@ authRouter.post(
 
 /**
  * POST /api/v1/auth/register
- * Registers a pre-approved Org Admin, creates the Organization + unique Org ID (orgCode),
- * links Supabase Auth when configured, and assigns ORG_OWNER role.
  */
 authRouter.post(
   '/register',
@@ -278,7 +341,6 @@ authRouter.post(
     const cleanEmail = String(email).toLowerCase().trim();
     const db = getDatabase();
 
-    // 1. Enforce pre-approved org admin email allowlist
     const pendingAuth = await db.findPendingOrgAuthorization(cleanEmail);
     const envApproved = isEnvPreapprovedOrgEmail(cleanEmail);
     if (!pendingAuth && !envApproved) {
@@ -319,14 +381,13 @@ authRouter.post(
       normalizedPhone = parsed;
     }
 
-    // 2. Verify Twilio SMS OTP when Twilio is configured or MFA strictly required
     const mustVerifyOtp = isTwilioMfaRequired() || Boolean(challengeId || otpCode);
     let phoneVerified = false;
     if (mustVerifyOtp) {
       if (getTwilioConfig().requireMfa && !isTwilioConfigured()) {
         res.status(503).json({
           error: 'Service Unavailable',
-          message: 'Twilio SMS verification is required by server policy but Twilio credentials are not configured.'
+          message: 'Twilio verification is required by server policy but Twilio credentials are not configured.'
         });
         return;
       }
@@ -334,7 +395,7 @@ authRouter.post(
       if (!challengeId || !otpCode) {
         res.status(400).json({
           error: 'Bad Request',
-          message: 'Twilio SMS verification code (challengeId and otpCode) is required to complete organization signup.'
+          message: 'Twilio verification code (challengeId and otpCode) is required to complete organization signup.'
         });
         return;
       }
@@ -386,7 +447,6 @@ authRouter.post(
       phoneVerified = true;
     }
 
-    // 3. Provision user in Supabase Auth if configured
     let supabaseUserId: string | undefined;
     if (isSupabaseAuthEnabled()) {
       const supaCreate = await createSupabaseAuthUser({
@@ -477,14 +537,13 @@ authRouter.post(
 
 /**
  * POST /api/v1/auth/login
- * Step 1 login: verifies password (Supabase Auth or bcrypt) + optional Org ID membership.
- * If Twilio 2FA is active, sends SMS OTP and returns a short-lived mfaChallengeToken.
+ * Step 1 Email + Password login with optional Twilio WhatsApp/SMS 2FA.
  */
 authRouter.post(
   '/login',
   validateBody(loginSchema),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    const { email, password, orgCode } = req.body;
+    const { email, password, orgCode, channel } = req.body;
     const db = getDatabase();
 
     const profile = await db.findProfileByIdentifier(String(email).trim());
@@ -500,27 +559,15 @@ authRouter.post(
     }
 
     const memberships = sanitizeMemberships(await db.getUserMemberships(profile.id));
-    let activeOrganizationId: string | undefined = memberships.find(m => m.isActive)?.organizationId;
-
-    if (orgCode && String(orgCode).trim()) {
-      const targetOrg = await db.getOrganizationByCodeOrSlug(String(orgCode).trim());
-      if (!targetOrg) {
-        res.status(404).json({
-          error: 'Not Found',
-          message: `Organization ID "${String(orgCode).trim()}" was not found`
-        });
-        return;
-      }
-      const matchedMembership = memberships.find(m => m.organizationId === targetOrg.id && m.isActive);
-      if (!matchedMembership && !profile.isSuperAdmin) {
-        res.status(403).json({
-          error: 'Forbidden',
-          message: 'You do not have active access to this Organization ID'
-        });
-        return;
-      }
-      activeOrganizationId = targetOrg.id;
+    const resolvedOrg = await resolveTargetOrgForLogin(profile, memberships, orgCode);
+    if (resolvedOrg.error) {
+      res.status(resolvedOrg.status || 403).json({
+        error: resolvedOrg.status === 404 ? 'Not Found' : 'Forbidden',
+        message: resolvedOrg.error
+      });
+      return;
     }
+    const activeOrganizationId = resolvedOrg.activeOrganizationId;
 
     const targetOrg = activeOrganizationId ? await db.getOrganizationById(activeOrganizationId) : null;
     const twilioCfg = getTwilioConfig();
@@ -528,7 +575,7 @@ authRouter.post(
     if (twilioCfg.requireMfa && !isTwilioConfigured()) {
       res.status(503).json({
         error: 'Service Unavailable',
-        message: 'Twilio SMS 2FA is required by server policy but Twilio credentials are not configured.'
+        message: 'Twilio 2FA is required by server policy but Twilio credentials are not configured.'
       });
       return;
     }
@@ -540,7 +587,7 @@ authRouter.post(
       res.status(403).json({
         error: 'Forbidden',
         message:
-          'A verified mobile phone number is required for Twilio 2FA. Ask your organization admin to add your phone number.'
+          'A registered mobile phone number is required for Twilio 2FA. Ask your organization admin to add your phone number.'
       });
       return;
     }
@@ -549,7 +596,11 @@ authRouter.post(
       isTwilioConfigured() && Boolean(profile.phone) && orgRequiresMfa && userMfaEnabled;
 
     if (shouldRequireTwilioMfa) {
-      const sendRes = await sendVerificationOtp(profile.phone!, 'sign-in');
+      const sendRes = await sendVerificationOtp(
+        profile.phone!,
+        'sign-in',
+        channel as TwilioChannel | undefined
+      );
       if (!sendRes.ok || !sendRes.provider || !sendRes.normalizedPhone) {
         res.status(502).json({
           error: 'Bad Gateway',
@@ -558,6 +609,7 @@ authRouter.post(
         return;
       }
 
+      const resolvedChannel: OtpChannel = sendRes.channel || 'whatsapp';
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
       const challenge = await db.createOtpChallenge({
         purpose: 'LOGIN_2FA',
@@ -566,6 +618,7 @@ authRouter.post(
         phone: sendRes.normalizedPhone,
         organizationId: activeOrganizationId,
         provider: sendRes.provider,
+        channel: resolvedChannel,
         codeHash: sendRes.codeHash,
         expiresAt
       });
@@ -574,13 +627,16 @@ authRouter.post(
         userId: profile.id,
         email: profile.email,
         challengeId: challenge.id,
-        organizationId: activeOrganizationId
+        organizationId: activeOrganizationId,
+        channel: resolvedChannel
       });
 
       res.json({
         mfaRequired: true,
         challengeToken,
+        channel: resolvedChannel,
         maskedPhone: sendRes.maskedPhone,
+        maskedDestination: sendRes.maskedPhone,
         expiresInSeconds: 300
       });
       return;
@@ -598,8 +654,192 @@ authRouter.post(
 );
 
 /**
+ * POST /api/v1/auth/whatsapp/send-otp
+ * Passwordless WhatsApp (or SMS) OTP login via Twilio for any user with a registered mobile number.
+ */
+authRouter.post(
+  '/whatsapp/send-otp',
+  validateBody(whatsappLoginOtpSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const { phone, orgCode, channel } = req.body;
+    const db = getDatabase();
+
+    if (!isTwilioConfigured()) {
+      res.status(503).json({
+        error: 'Service Unavailable',
+        message: 'Twilio WhatsApp/SMS login is not configured on the server.'
+      });
+      return;
+    }
+
+    const normalizedPhone = normalizeE164Phone(phone);
+    if (!normalizedPhone) {
+      res.status(400).json({
+        error: 'Bad Request',
+        message: 'Enter a valid mobile number in E.164 format (e.g. +919876543210)'
+      });
+      return;
+    }
+
+    const profile = await db.findProfileByPhone(normalizedPhone);
+    if (!profile) {
+      res.status(404).json({
+        error: 'Not Found',
+        message:
+          'No TeleTrack account is linked to this mobile number. Ask your organization admin to add your mobile number.'
+      });
+      return;
+    }
+
+    const memberships = sanitizeMemberships(await db.getUserMemberships(profile.id));
+    const resolvedOrg = await resolveTargetOrgForLogin(profile, memberships, orgCode);
+    if (resolvedOrg.error) {
+      res.status(resolvedOrg.status || 403).json({
+        error: resolvedOrg.status === 404 ? 'Not Found' : 'Forbidden',
+        message: resolvedOrg.error
+      });
+      return;
+    }
+
+    const targetChannel: TwilioChannel = channel === 'sms' ? 'sms' : 'whatsapp';
+    const sendRes = await sendVerificationOtp(normalizedPhone, 'WhatsApp login', targetChannel);
+    if (!sendRes.ok || !sendRes.provider || !sendRes.normalizedPhone) {
+      res.status(502).json({
+        error: 'Bad Gateway',
+        message: sendRes.error || 'Failed to deliver WhatsApp OTP via Twilio'
+      });
+      return;
+    }
+
+    const resolvedChannel: OtpChannel = sendRes.channel || targetChannel;
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const challenge = await db.createOtpChallenge({
+      purpose: 'LOGIN_OTP',
+      userId: profile.id,
+      email: profile.email,
+      phone: sendRes.normalizedPhone,
+      organizationId: resolvedOrg.activeOrganizationId,
+      provider: sendRes.provider,
+      channel: resolvedChannel,
+      codeHash: sendRes.codeHash,
+      expiresAt
+    });
+
+    const challengeToken = signMfaChallengeToken({
+      userId: profile.id,
+      email: profile.email,
+      challengeId: challenge.id,
+      organizationId: resolvedOrg.activeOrganizationId,
+      channel: resolvedChannel
+    });
+
+    res.json({
+      mfaRequired: true,
+      challengeToken,
+      channel: resolvedChannel,
+      maskedPhone: sendRes.maskedPhone,
+      maskedDestination: sendRes.maskedPhone,
+      expiresInSeconds: 300
+    });
+  })
+);
+
+/**
+ * POST /api/v1/auth/email/send-otp
+ * Passwordless Email OTP login via Supabase Auth Email OTP.
+ */
+authRouter.post(
+  '/email/send-otp',
+  validateBody(emailLoginOtpSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const { email, orgCode } = req.body;
+    const cleanEmail = String(email).toLowerCase().trim();
+    const db = getDatabase();
+
+    if (!isSupabaseEmailOtpEnabled()) {
+      res.status(503).json({
+        error: 'Service Unavailable',
+        message: 'Email OTP login requires Supabase Auth to be configured on the server.'
+      });
+      return;
+    }
+
+    const profile = await db.findProfileByEmail(cleanEmail);
+    if (!profile) {
+      res.status(404).json({
+        error: 'Not Found',
+        message: 'No TeleTrack account is registered with this email address.'
+      });
+      return;
+    }
+
+    const memberships = sanitizeMemberships(await db.getUserMemberships(profile.id));
+    const resolvedOrg = await resolveTargetOrgForLogin(profile, memberships, orgCode);
+    if (resolvedOrg.error) {
+      res.status(resolvedOrg.status || 403).json({
+        error: resolvedOrg.status === 404 ? 'Not Found' : 'Forbidden',
+        message: resolvedOrg.error
+      });
+      return;
+    }
+
+    // Ensure profile exists in Supabase Auth before triggering Email OTP
+    if (!profile.supabaseUserId && isSupabaseAuthEnabled()) {
+      const provisioned = await createSupabaseAuthUser({
+        email: cleanEmail,
+        password: generateTempPassword(20),
+        fullName: profile.fullName,
+        phone: profile.phone,
+        metadata: { teletrack_profile_id: profile.id }
+      });
+      if (provisioned.ok && provisioned.userId) {
+        await db.updateProfile(profile.id, { supabaseUserId: provisioned.userId });
+      }
+    }
+
+    const sendRes = await sendSupabaseEmailOtp(cleanEmail);
+    if (!sendRes.ok) {
+      res.status(502).json({
+        error: 'Bad Gateway',
+        message: sendRes.error || 'Failed to send login verification email'
+      });
+      return;
+    }
+
+    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const challenge = await db.createOtpChallenge({
+      purpose: 'LOGIN_OTP',
+      userId: profile.id,
+      email: cleanEmail,
+      phone: profile.phone || 'email',
+      organizationId: resolvedOrg.activeOrganizationId,
+      provider: 'SUPABASE_EMAIL_OTP',
+      channel: 'email',
+      expiresAt
+    });
+
+    const challengeToken = signMfaChallengeToken({
+      userId: profile.id,
+      email: cleanEmail,
+      challengeId: challenge.id,
+      organizationId: resolvedOrg.activeOrganizationId,
+      channel: 'email'
+    });
+
+    const maskedEmail = maskEmailAddress(cleanEmail);
+    res.json({
+      mfaRequired: true,
+      challengeToken,
+      channel: 'email',
+      maskedDestination: maskedEmail,
+      expiresInSeconds: 600
+    });
+  })
+);
+
+/**
  * POST /api/v1/auth/verify-otp
- * Step 2 login: validates the mfaChallengeToken + Twilio SMS OTP and issues a full access JWT.
+ * Unified Step 2 verification for Login 2FA, WhatsApp OTP login, and Email OTP login.
  */
 authRouter.post(
   '/verify-otp',
@@ -612,18 +852,22 @@ authRouter.post(
     try {
       payload = jwt.verify(challengeToken, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
     } catch {
-      res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired MFA challenge token' });
+      res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired verification challenge token' });
       return;
     }
 
     if (payload.purpose !== 'mfa_challenge' || !payload.challengeId || !payload.sub) {
-      res.status(401).json({ error: 'Unauthorized', message: 'Malformed MFA challenge token' });
+      res.status(401).json({ error: 'Unauthorized', message: 'Malformed verification challenge token' });
       return;
     }
 
     const challenge = await db.getOtpChallengeById(String(payload.challengeId));
-    if (!challenge || challenge.purpose !== 'LOGIN_2FA' || challenge.userId !== String(payload.sub)) {
-      res.status(401).json({ error: 'Unauthorized', message: 'MFA challenge not found' });
+    if (
+      !challenge ||
+      (challenge.purpose !== 'LOGIN_2FA' && challenge.purpose !== 'LOGIN_OTP') ||
+      challenge.userId !== String(payload.sub)
+    ) {
+      res.status(401).json({ error: 'Unauthorized', message: 'Verification challenge not found' });
       return;
     }
 
@@ -645,19 +889,30 @@ authRouter.post(
       return;
     }
 
-    const checkRes = await checkVerificationOtp({
-      phone: challenge.phone,
-      code,
-      provider: challenge.provider,
-      storedCodeHash: challenge.codeHash
-    });
+    let valid = false;
+    let verifyError: string | undefined;
 
-    if (!checkRes.valid) {
+    if (challenge.provider === 'SUPABASE_EMAIL_OTP') {
+      const emailCheck = await verifySupabaseEmailOtp(challenge.email, code);
+      valid = emailCheck.ok;
+      verifyError = emailCheck.error;
+    } else {
+      const twilioCheck = await checkVerificationOtp({
+        phone: challenge.phone,
+        code,
+        provider: challenge.provider,
+        storedCodeHash: challenge.codeHash
+      });
+      valid = twilioCheck.valid;
+      verifyError = twilioCheck.error;
+    }
+
+    if (!valid) {
       const attempts = await db.incrementOtpChallengeAttempts(challenge.id);
       const remaining = Math.max(0, challenge.maxAttempts - attempts);
       res.status(401).json({
         error: 'Unauthorized',
-        message: `${checkRes.error || 'Invalid verification code'}. ${remaining} attempt(s) remaining.`
+        message: `${verifyError || 'Invalid verification code'}. ${remaining} attempt(s) remaining.`
       });
       return;
     }
@@ -670,19 +925,30 @@ authRouter.post(
       return;
     }
 
-    const updatedProfile = (await db.updateProfile(profile.id, { phoneVerified: true })) || profile;
+    const updatedProfile =
+      challenge.channel !== 'email'
+        ? (await db.updateProfile(profile.id, { phoneVerified: true })) || profile
+        : profile;
+
     const memberships = sanitizeMemberships(await db.getUserMemberships(profile.id));
     const activeOrganizationId =
       challenge.organizationId || memberships.find(m => m.isActive)?.organizationId;
 
+    const auditAction =
+      challenge.purpose === 'LOGIN_OTP'
+        ? challenge.channel === 'email'
+          ? 'LOGIN_EMAIL_OTP_VERIFIED'
+          : 'LOGIN_WHATSAPP_OTP_VERIFIED'
+        : 'LOGIN_MFA_VERIFIED';
+
     await db.createAuditLog({
       organizationId: activeOrganizationId,
       actorId: profile.id,
-      action: 'LOGIN_MFA_VERIFIED',
+      action: auditAction,
       resourceType: 'auth_otp_challenges',
       resourceId: challenge.id,
       ipAddress: req.ip,
-      details: { provider: challenge.provider }
+      details: { provider: challenge.provider, channel: challenge.channel }
     });
 
     const token = signAccessToken(updatedProfile, true);
@@ -698,36 +964,66 @@ authRouter.post(
 
 /**
  * POST /api/v1/auth/resend-otp
- * Resends SMS OTP for an active LOGIN_2FA challenge and refreshes expiry.
+ * Resends OTP (supports switching between WhatsApp and SMS, or resending Email OTP).
  */
 authRouter.post(
   '/resend-otp',
   validateBody(resendOtpSchema),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    const { challengeToken } = req.body;
+    const { challengeToken, channel } = req.body;
     const db = getDatabase();
 
     let payload: jwt.JwtPayload;
     try {
       payload = jwt.verify(challengeToken, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
     } catch {
-      res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired MFA challenge token' });
+      res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired verification challenge token' });
       return;
     }
 
     if (payload.purpose !== 'mfa_challenge' || !payload.challengeId || !payload.sub) {
-      res.status(401).json({ error: 'Unauthorized', message: 'Malformed MFA challenge token' });
+      res.status(401).json({ error: 'Unauthorized', message: 'Malformed verification challenge token' });
       return;
     }
 
     const challenge = await db.getOtpChallengeById(String(payload.challengeId));
     if (!challenge || challenge.consumedAt || challenge.userId !== String(payload.sub)) {
-      res.status(401).json({ error: 'Unauthorized', message: 'Active MFA challenge not found' });
+      res.status(401).json({ error: 'Unauthorized', message: 'Active verification challenge not found' });
       return;
     }
 
-    const sendRes = await sendVerificationOtp(challenge.phone, 'sign-in');
-    if (!sendRes.ok) {
+    if (challenge.provider === 'SUPABASE_EMAIL_OTP' || channel === 'email') {
+      const emailRes = await sendSupabaseEmailOtp(challenge.email);
+      if (!emailRes.ok) {
+        res.status(502).json({
+          error: 'Bad Gateway',
+          message: emailRes.error || 'Failed to resend login verification email'
+        });
+        return;
+      }
+      const newExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+      await db.updateOtpChallengeCodeHash(challenge.id, undefined, newExpiresAt, 'SUPABASE_EMAIL_OTP', 'email');
+      const newChallengeToken = signMfaChallengeToken({
+        userId: String(payload.sub),
+        email: challenge.email,
+        challengeId: challenge.id,
+        organizationId: challenge.organizationId,
+        channel: 'email'
+      });
+      res.json({
+        challengeToken: newChallengeToken,
+        channel: 'email',
+        maskedDestination: maskEmailAddress(challenge.email),
+        expiresInSeconds: 600
+      });
+      return;
+    }
+
+    const nextChannel: TwilioChannel =
+      channel === 'sms' ? 'sms' : channel === 'whatsapp' ? 'whatsapp' : (challenge.channel === 'sms' ? 'sms' : 'whatsapp');
+
+    const sendRes = await sendVerificationOtp(challenge.phone, 'sign-in', nextChannel);
+    if (!sendRes.ok || !sendRes.provider) {
       res.status(502).json({
         error: 'Bad Gateway',
         message: sendRes.error || 'Failed to resend Twilio verification code'
@@ -735,19 +1031,29 @@ authRouter.post(
       return;
     }
 
+    const resolvedChannel: OtpChannel = sendRes.channel || nextChannel;
     const newExpiresAt = new Date(Date.now() + 5 * 60 * 1000);
-    await db.updateOtpChallengeCodeHash(challenge.id, sendRes.codeHash, newExpiresAt);
+    await db.updateOtpChallengeCodeHash(
+      challenge.id,
+      sendRes.codeHash,
+      newExpiresAt,
+      sendRes.provider,
+      resolvedChannel
+    );
 
     const newChallengeToken = signMfaChallengeToken({
       userId: String(payload.sub),
       email: challenge.email,
       challengeId: challenge.id,
-      organizationId: challenge.organizationId
+      organizationId: challenge.organizationId,
+      channel: resolvedChannel
     });
 
     res.json({
       challengeToken: newChallengeToken,
+      channel: resolvedChannel,
       maskedPhone: sendRes.maskedPhone,
+      maskedDestination: sendRes.maskedPhone,
       expiresInSeconds: 300
     });
   })

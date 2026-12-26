@@ -795,6 +795,20 @@ export class MemoryDatabase implements IDatabase {
     return null;
   }
 
+  async findProfileByPhone(phone: string): Promise<(UserProfile & { passwordHash?: string }) | null> {
+    const clean = phone.trim();
+    const digits = clean.replace(/\D/g, '');
+    const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
+    for (const p of this.profiles.values()) {
+      if (!p.phone) continue;
+      if (p.phone.trim() === clean) return { ...p };
+      const pDigits = p.phone.replace(/\D/g, '');
+      if (digits && pDigits === digits) return { ...p };
+      if (last10.length === 10 && pDigits.endsWith(last10)) return { ...p };
+    }
+    return null;
+  }
+
   async findProfileById(id: string): Promise<UserProfile | null> {
     const p = this.profiles.get(id);
     if (!p) return null;
@@ -950,12 +964,13 @@ export class MemoryDatabase implements IDatabase {
   }
 
   async createOtpChallenge(data: {
-    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'LOGIN_OTP' | 'PHONE_VERIFY';
     userId?: string;
     email: string;
     phone: string;
     organizationId?: string;
     provider: string;
+    channel?: 'whatsapp' | 'sms' | 'email';
     codeHash?: string;
     expiresAt: Date;
   }): Promise<OtpChallengeRecord> {
@@ -968,6 +983,7 @@ export class MemoryDatabase implements IDatabase {
       phone: data.phone,
       organizationId: data.organizationId,
       provider: data.provider,
+      channel: data.channel || 'whatsapp',
       codeHash: data.codeHash,
       attempts: 0,
       maxAttempts: 5,
@@ -1001,11 +1017,19 @@ export class MemoryDatabase implements IDatabase {
     this.saveToDisk();
   }
 
-  async updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void> {
+  async updateOtpChallengeCodeHash(
+    challengeId: string,
+    codeHash: string | undefined,
+    expiresAt: Date,
+    provider?: string,
+    channel?: 'whatsapp' | 'sms' | 'email'
+  ): Promise<void> {
     const rec = this.otpChallenges.get(challengeId);
     if (!rec) return;
     rec.codeHash = codeHash;
     rec.expiresAt = expiresAt.toISOString();
+    if (provider) rec.provider = provider;
+    if (channel) rec.channel = channel;
     rec.attempts = 0;
     this.otpChallenges.set(challengeId, rec);
     this.saveToDisk();

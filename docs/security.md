@@ -5,9 +5,10 @@
 - **Unique Human-Readable Org ID**: When the pre-approved email completes signup (`POST /api/v1/auth/register`), the API generates a unique `org_code` (e.g. `ORG-ACME-4F92`), binds `admin_email`, assigns the creator `ORG_OWNER`, and marks the authorization single-use (`USED`). Unapproved calls to `/api/v1/auth/register`, `/api/v1/organizations`, or `/api/v1/devices/enroll-register` are rejected with `403`.
 - **Supabase Auth Integration**: When `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are configured, user creation, sign-in password verification, password resets, and Bearer JWT validation integrate with Supabase Auth (GoTrue), linking `profiles.supabase_user_id` to `auth.users(id)` for Postgres RLS compatibility.
 
-## 2. Two-Factor Authentication (Twilio SMS OTP)
-- **Twilio Verify v2 & Programmable SMS**: When `TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN` + `TWILIO_VERIFY_SERVICE_SID` (or `TWILIO_FROM_NUMBER`) are configured, organization signup and member logins require a 6-digit SMS OTP challenge (`auth_otp_challenges`) with 5-minute TTL, single-use consumption, and max 5 verification attempts.
-- **MFA Token Isolation**: Step 1 login returns a short-lived `purpose: 'mfa_challenge'` JWT that `requireUserAuth` explicitly rejects (`401`) on every protected API endpoint until `POST /api/v1/auth/verify-otp` completes and mints a full `purpose: 'access'` token.
+## 2. Multi-Channel Authentication (Email OTP & Twilio WhatsApp / SMS)
+- **Email Login**: Supports both Email + Password (Supabase Auth / bcrypt) and passwordless **Email OTP** (`POST /api/v1/auth/email/send-otp` via Supabase Auth 6-digit email verification code).
+- **WhatsApp Login & 2FA via Twilio**: Supports passwordless **WhatsApp Login** (`POST /api/v1/auth/whatsapp/send-otp`) and 2FA OTP delivery over WhatsApp using Twilio's approved Meta `whatsapp/authentication` Content Template (`TWILIO_WHATSAPP_FROM` + `TWILIO_WHATSAPP_CONTENT_SID`), with automatic fallback/switching to Twilio Verify v2 or Programmable SMS (`TWILIO_FROM_NUMBER`). All OTP challenges (`auth_otp_challenges`) use CSPRNG 6-digit codes stored as HMAC-SHA256 hashes with 5-minute TTL, single-use consumption, and max 5 verification attempts.
+- **MFA Token Isolation**: Step 1 challenges return a short-lived `purpose: 'mfa_challenge'` JWT that `requireUserAuth` explicitly rejects (`401`) on every protected API endpoint until `POST /api/v1/auth/verify-otp` completes and mints a full `purpose: 'access'` token.
 - **Fail-Closed Policy**: Setting `REQUIRE_TWILIO_MFA=true` prevents login or org signup from bypassing 2FA if Twilio credentials are misconfigured or missing.
 
 ## 3. Token Separation & Private Media Storage
