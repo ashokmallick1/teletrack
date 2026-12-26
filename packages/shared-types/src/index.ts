@@ -2,7 +2,29 @@
  * Core domain types and API contracts for TeleTrack-like Call Analytics SaaS
  */
 
-export type UserRole = 'SUPER_ADMIN' | 'ORG_OWNER' | 'ORG_ADMIN' | 'MANAGER' | 'EMPLOYEE';
+export type UserRole = 'SUPER_ADMIN' | 'ORG_OWNER' | 'ORG_ADMIN' | 'MANAGER' | 'EXECUTIVE' | 'EMPLOYEE';
+
+export function normalizeUserRole(role: UserRole): UserRole {
+  return role === 'EMPLOYEE' ? 'EXECUTIVE' : role;
+}
+
+export function getRoleDisplayName(role?: UserRole): string {
+  switch (role) {
+    case 'SUPER_ADMIN':
+      return 'Super Admin';
+    case 'ORG_OWNER':
+      return 'Owner';
+    case 'ORG_ADMIN':
+      return 'Admin';
+    case 'MANAGER':
+      return 'Manager';
+    case 'EXECUTIVE':
+    case 'EMPLOYEE':
+      return 'Executive';
+    default:
+      return 'Executive';
+  }
+}
 
 export type CallDirection = 'INCOMING' | 'OUTGOING' | 'MISSED' | 'REJECTED' | 'UNKNOWN';
 
@@ -23,6 +45,9 @@ export interface UserProfile {
   fullName: string;
   avatarUrl?: string;
   phone?: string;
+  phoneVerified?: boolean;
+  mfaEnabled?: boolean;
+  supabaseUserId?: string;
   isSuperAdmin: boolean;
   createdAt: string;
   updatedAt: string;
@@ -30,15 +55,53 @@ export interface UserProfile {
 
 export interface Organization {
   id: string;
+  orgCode: string; // Human-readable unique Org ID generated at org creation (e.g. ORG-ACME-4821)
   name: string;
   slug: string;
+  adminEmail?: string;
   logoUrl?: string;
   timezone: string;
   retentionDays: number;
   maskPhoneNumbers: boolean;
+  requireMfa?: boolean;
   maxDevices: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export type OrgAuthorizationStatus = 'PENDING' | 'USED' | 'REVOKED' | 'EXPIRED';
+
+export interface OrgAuthorization {
+  id: string;
+  adminEmail: string;
+  organizationName?: string;
+  phone?: string;
+  maxDevices: number;
+  status: OrgAuthorizationStatus;
+  organizationId?: string;
+  orgCode?: string;
+  authorizedBy: string;
+  expiresAt: string;
+  usedAt?: string;
+  createdAt: string;
+}
+
+export interface AuthCapabilities {
+  supabaseAuthEnabled: boolean;
+  supabaseStorageEnabled: boolean;
+  twilioMfaEnabled: boolean;
+  allowlistRequired: boolean;
+}
+
+export interface AuthLoginResponse {
+  mfaRequired: boolean;
+  token?: string;
+  user?: UserProfile;
+  memberships?: OrganizationMembership[];
+  activeOrganizationId?: string;
+  challengeToken?: string;
+  maskedPhone?: string;
+  expiresInSeconds?: number;
 }
 
 export interface OrganizationMembership {
@@ -177,6 +240,7 @@ export interface CallEvent {
   metadata?: Record<string, any>;
   hasRecording?: boolean;
   recordingUrl?: string;
+  recordingStoragePath?: string;
   recordingDurationSeconds?: number;
   recordingFileSize?: number;
   aiAnalysis?: CallAiAnalysis;
@@ -646,16 +710,20 @@ export interface CreateEmployeeRequest {
   fullName: string;
   username?: string;
   email?: string;
+  phone?: string;
   password?: string;
   role: UserRole;
   teamId?: string;
   employeeCode?: string;
+  mfaEnabled?: boolean;
 }
 
 export interface EmployeeCredentials {
   username: string;
   email: string;
+  phone?: string;
   password?: string;
+  orgCode: string;
   orgSlug: string;
   orgName: string;
   webPortalUrl: string;
@@ -810,6 +878,7 @@ export interface ClientVisit {
   outcome: ClientVisitOutcome;
   notes?: string;
   photoUrl?: string;
+  photoStoragePath?: string;
   durationMinutes?: number;
   createdAt: string;
 }
@@ -888,6 +957,7 @@ export interface CreateClientVisitRequest {
   outcome: ClientVisitOutcome;
   notes?: string;
   photoUrl?: string;
+  photoStoragePath?: string;
   durationMinutes?: number;
 }
 

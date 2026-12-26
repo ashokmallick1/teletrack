@@ -23,7 +23,12 @@ import {
   Laptop,
   CheckSquare
 } from 'lucide-react';
-import { OrganizationMembership, Team, UserRole, EmployeeCredentials } from '@teletrack/shared-types';
+import {
+  OrganizationMembership,
+  Team,
+  UserRole,
+  getRoleDisplayName
+} from '@teletrack/shared-types';
 import { Modal } from '../components/Modal';
 import { QrCodeCanvas } from '../components/QrCodeCanvas';
 import { generateSecureTempPassword } from '../utils/sanitize';
@@ -45,11 +50,12 @@ export const Employees: React.FC = () => {
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('');
   const [usernameTouched, setUsernameTouched] = useState(false);
   const [emailTouched, setEmailTouched] = useState(false);
   const [password, setPassword] = useState(() => generateSecureTempPassword(12));
   const [showPassword, setShowPassword] = useState(false);
-  const [role, setRole] = useState<UserRole>('EMPLOYEE');
+  const [role, setRole] = useState<UserRole>('EXECUTIVE');
   const [teamId, setTeamId] = useState('');
   const [employeeCode, setEmployeeCode] = useState('');
   const [inviteLoading, setInviteLoading] = useState(false);
@@ -60,8 +66,10 @@ export const Employees: React.FC = () => {
     fullName: string;
     username: string;
     email: string;
+    phone?: string;
     password?: string;
     role: string;
+    orgCode: string;
     orgSlug: string;
     orgName: string;
     apkDownloadUrl: string;
@@ -72,9 +80,10 @@ export const Employees: React.FC = () => {
 
   // Edit Employee Modal
   const [editingMember, setEditingMember] = useState<OrganizationMembership | null>(null);
-  const [editRole, setEditRole] = useState<UserRole>('EMPLOYEE');
+  const [editRole, setEditRole] = useState<UserRole>('EXECUTIVE');
   const [editTeamId, setEditTeamId] = useState('');
   const [editCode, setEditCode] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const [editLoading, setEditLoading] = useState(false);
   const [editSuccess, setEditSuccess] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
@@ -103,10 +112,14 @@ export const Employees: React.FC = () => {
   const [newTeamDesc, setNewTeamDesc] = useState('');
   const [teamLoading, setTeamLoading] = useState(false);
 
-  const canManageEmployees =
-    user?.isSuperAdmin ||
-    activeMembership?.role === 'ORG_OWNER' ||
-    activeMembership?.role === 'ORG_ADMIN';
+  const isOwnerOrSuper = Boolean(user?.isSuperAdmin) || activeMembership?.role === 'ORG_OWNER';
+  const canManageEmployees = isOwnerOrSuper || activeMembership?.role === 'ORG_ADMIN';
+
+  const canModifyMember = (m: OrganizationMembership) => {
+    if (!canManageEmployees) return false;
+    if ((m.role === 'ORG_OWNER' || m.role === 'ORG_ADMIN') && !isOwnerOrSuper) return false;
+    return true;
+  };
 
   const loadData = async () => {
     if (!activeOrg) return;
@@ -135,11 +148,12 @@ export const Employees: React.FC = () => {
     setFullName('');
     setUsername('');
     setEmail('');
+    setPhone('');
     setUsernameTouched(false);
     setEmailTouched(false);
     setPassword(generateRandomPassword());
     setShowPassword(false);
-    setRole('EMPLOYEE');
+    setRole('EXECUTIVE');
     setTeamId('');
     setEmployeeCode('');
     setInviteError(null);
@@ -159,8 +173,9 @@ export const Employees: React.FC = () => {
   };
 
   const handleCopyJoinCode = () => {
-    if (!activeOrg?.slug) return;
-    navigator.clipboard.writeText(activeOrg.slug);
+    const code = activeOrg?.orgCode || activeOrg?.slug;
+    if (!code) return;
+    navigator.clipboard.writeText(code);
     setCopiedJoinCode(true);
     setTimeout(() => setCopiedJoinCode(false), 2000);
   };
@@ -171,17 +186,19 @@ export const Employees: React.FC = () => {
     fullName: string;
     username: string;
     email: string;
+    phone?: string;
     password?: string;
+    orgCode?: string;
     orgSlug?: string;
     orgName?: string;
   }) => {
     return `Welcome to TeleTrack!
 Company: ${creds.orgName || activeOrg?.name}
+Organization ID (Org ID): ${creds.orgCode || activeOrg?.orgCode || creds.orgSlug || activeOrg?.slug}
 Name: ${creds.fullName}
 User ID: ${creds.username}
-Email: ${creds.email}
+Email: ${creds.email}${creds.phone ? `\n2FA Mobile: ${creds.phone}` : ''}
 Password: ${creds.password || '(Contact Admin)'}
-Organization Join Code: ${creds.orgSlug || activeOrg?.slug}
 
 Mobile App (Android APK):
 ${portalOrigin}/teletrack.apk
@@ -207,6 +224,7 @@ ${portalOrigin}
         fullName: fullName.trim(),
         username: cleanUsername || undefined,
         email: cleanEmail,
+        phone: phone.trim() || undefined,
         password: pass,
         role,
         teamId: teamId || undefined,
@@ -218,8 +236,10 @@ ${portalOrigin}
         fullName: fullName.trim(),
         username: res.credentials?.username || cleanUsername || cleanEmail.split('@')[0],
         email: res.credentials?.email || cleanEmail,
+        phone: res.credentials?.phone || phone.trim() || undefined,
         password: pass,
-        role,
+        role: getRoleDisplayName(role),
+        orgCode: res.credentials?.orgCode || activeOrg?.orgCode || activeOrg?.slug || '',
         orgSlug: activeOrg?.slug || '',
         orgName: activeOrg?.name || 'Company',
         apkDownloadUrl: `${portalOrigin}/teletrack.apk`,
@@ -278,9 +298,10 @@ ${portalOrigin}
 
   const openEditModal = (m: OrganizationMembership) => {
     setEditingMember(m);
-    setEditRole(m.role);
+    setEditRole(m.role === 'EMPLOYEE' ? 'EXECUTIVE' : m.role);
     setEditTeamId(m.teamId || '');
     setEditCode(m.employeeCode || '');
+    setEditPhone(m.user?.phone || '');
     setEditError(null);
     setEditSuccess(false);
   };
@@ -294,7 +315,8 @@ ${portalOrigin}
       await client.updateEmployee(editingMember.id, {
         role: editRole,
         teamId: editTeamId || null,
-        employeeCode: editCode || undefined
+        employeeCode: editCode || undefined,
+        ...(editPhone.trim() ? { phone: editPhone.trim() } : {})
       });
       setEditSuccess(true);
       setTimeout(() => {
@@ -444,10 +466,10 @@ ${portalOrigin}
             <div className="flex items-center gap-3 bg-white px-4 py-3 rounded-xl border border-indigo-200 shadow-sm shrink-0">
               <div>
                 <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                  Organization Join Code
+                  Organization ID (Org ID)
                 </p>
                 <p className="font-mono text-lg font-extrabold text-indigo-700">
-                  {activeOrg.slug}
+                  {activeOrg.orgCode || activeOrg.slug}
                 </p>
               </div>
               <button
@@ -462,7 +484,7 @@ ${portalOrigin}
                 ) : (
                   <>
                     <Copy className="h-3.5 w-3.5" />
-                    <span>Copy Code</span>
+                    <span>Copy Org ID</span>
                   </>
                 )}
               </button>
@@ -534,7 +556,7 @@ ${portalOrigin}
                     <td className="px-6 py-4 whitespace-nowrap">
                       <div className="space-y-1">
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200/60">
-                          {m.role}
+                          {getRoleDisplayName(m.role)}
                         </span>
                         <div className="text-xs text-slate-600 font-medium">
                           {m.team?.name || <span className="text-slate-400">General Team</span>}
@@ -542,6 +564,9 @@ ${portalOrigin}
                             <span className="ml-1.5 font-mono text-[11px] text-slate-400">({m.employeeCode})</span>
                           )}
                         </div>
+                        {m.user?.phone && (
+                          <div className="text-[11px] font-mono text-slate-400">{m.user.phone}</div>
+                        )}
                       </div>
                     </td>
 
@@ -625,14 +650,16 @@ ${portalOrigin}
                               </>
                             )}
                           </button>
-                          <button
-                            onClick={() => openResetPasswordModal(m)}
-                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
-                            title="Reset employee password"
-                          >
-                            <KeyRound className="h-3.5 w-3.5 text-slate-500" />
-                            <span>Password</span>
-                          </button>
+                          {canModifyMember(m) && (
+                            <button
+                              onClick={() => openResetPasswordModal(m)}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
+                              title="Reset employee password"
+                            >
+                              <KeyRound className="h-3.5 w-3.5 text-slate-500" />
+                              <span>Password</span>
+                            </button>
+                          )}
                           <button
                             onClick={() => handleQuickToken(m)}
                             className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200/60 transition"
@@ -640,13 +667,15 @@ ${portalOrigin}
                           >
                             <QrCode className="h-3.5 w-3.5" />
                           </button>
-                          <button
-                            onClick={() => openEditModal(m)}
-                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
-                            title="Edit role, team, or employee code"
-                          >
-                            <Edit3 className="h-3.5 w-3.5 text-slate-500" />
-                          </button>
+                          {canModifyMember(m) && (
+                            <button
+                              onClick={() => openEditModal(m)}
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition"
+                              title="Edit role, team, phone, or employee code"
+                            >
+                              <Edit3 className="h-3.5 w-3.5 text-slate-500" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     )}
@@ -787,18 +816,32 @@ ${portalOrigin}
             </div>
           </div>
 
+          {/* Mobile Phone (Twilio 2FA) */}
+          <div>
+            <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">
+              Mobile Phone Number <span className="text-slate-400 font-normal">(For Twilio SMS 2FA)</span>
+            </label>
+            <input
+              type="tel"
+              value={phone}
+              onChange={e => setPhone(e.target.value)}
+              placeholder="+919876543210"
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
+            />
+          </div>
+
           {/* Role & Team */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Role</label>
+              <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Access Level / Role</label>
               <select
                 value={role}
                 onChange={e => setRole(e.target.value as UserRole)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-blue-500 bg-white"
               >
-                <option value="EMPLOYEE">EMPLOYEE (Standard Telecaller)</option>
-                <option value="MANAGER">MANAGER (Team Supervisor)</option>
-                <option value="ORG_ADMIN">ORG_ADMIN (Full Admin)</option>
+                <option value="EXECUTIVE">Executive (Telecaller / Field Agent)</option>
+                <option value="MANAGER">Manager (Team Supervisor)</option>
+                {isOwnerOrSuper && <option value="ORG_ADMIN">Admin (Organization Admin)</option>}
               </select>
             </div>
 
@@ -858,7 +901,7 @@ ${portalOrigin}
                   </div>
                 </div>
                 <span className="font-mono text-xs font-bold text-indigo-700 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 shadow-sm">
-                  {createdCredentials.orgSlug}
+                  {createdCredentials.orgCode || createdCredentials.orgSlug}
                 </span>
               </div>
 
@@ -1071,16 +1114,16 @@ ${portalOrigin}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Role</label>
+                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Access Level / Role</label>
                 <select
                   value={editRole}
                   onChange={e => setEditRole(e.target.value as UserRole)}
                   className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-blue-500 bg-white"
                 >
-                  <option value="EMPLOYEE">EMPLOYEE</option>
-                  <option value="MANAGER">MANAGER</option>
-                  <option value="ORG_ADMIN">ORG_ADMIN</option>
-                  <option value="ORG_OWNER">ORG_OWNER</option>
+                  <option value="EXECUTIVE">Executive</option>
+                  <option value="MANAGER">Manager</option>
+                  {isOwnerOrSuper && <option value="ORG_ADMIN">Admin</option>}
+                  {isOwnerOrSuper && <option value="ORG_OWNER">Owner</option>}
                 </select>
               </div>
 
@@ -1099,14 +1142,26 @@ ${portalOrigin}
               </div>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Employee Code</label>
-              <input
-                type="text"
-                value={editCode}
-                onChange={e => setEditCode(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Employee Code</label>
+                <input
+                  type="text"
+                  value={editCode}
+                  onChange={e => setEditCode(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Mobile Phone (2FA)</label>
+                <input
+                  type="tel"
+                  value={editPhone}
+                  onChange={e => setEditPhone(e.target.value)}
+                  placeholder="+919876543210"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono focus:outline-none focus:border-blue-500"
+                />
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-4 border-t border-slate-100">

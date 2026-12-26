@@ -46,22 +46,85 @@ import {
   ClientVisit,
   ClientVisitOutcome,
   LiveAgentLocation,
-  FieldTrackingSummary
+  FieldTrackingSummary,
+  OrgAuthorization
 } from '@teletrack/shared-types';
+
+export interface OtpChallengeRecord {
+  id: string;
+  purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+  userId?: string;
+  email: string;
+  phone: string;
+  organizationId?: string;
+  provider: string;
+  codeHash?: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: string;
+  consumedAt?: string;
+  createdAt: string;
+}
 
 export interface IDatabase {
   // Profiles & Auth
   findProfileByEmail(email: string): Promise<(UserProfile & { passwordHash?: string }) | null>;
   findProfileByIdentifier(identifier: string): Promise<(UserProfile & { passwordHash?: string }) | null>;
   findProfileById(id: string): Promise<UserProfile | null>;
-  createProfile(profile: Partial<UserProfile> & { email: string; fullName: string; passwordHash: string; username?: string }): Promise<UserProfile>;
+  findProfileBySupabaseUserId(supabaseUserId: string): Promise<UserProfile | null>;
+  createProfile(
+    profile: Partial<UserProfile> & { email: string; fullName: string; passwordHash: string; username?: string }
+  ): Promise<UserProfile>;
+  updateProfile(
+    userId: string,
+    data: { phone?: string; phoneVerified?: boolean; mfaEnabled?: boolean; supabaseUserId?: string; fullName?: string }
+  ): Promise<UserProfile | null>;
   updateProfilePassword(userId: string, passwordHash: string): Promise<boolean>;
-  
+
+  // Org Admin Pre-Approval Allowlist & OTP Challenges
+  listOrgAuthorizations(): Promise<OrgAuthorization[]>;
+  findPendingOrgAuthorization(email: string): Promise<OrgAuthorization | null>;
+  createOrgAuthorization(data: {
+    adminEmail: string;
+    organizationName?: string;
+    phone?: string;
+    maxDevices?: number;
+    authorizedBy: string;
+    expiresAt: Date;
+  }): Promise<OrgAuthorization>;
+  markOrgAuthorizationUsed(authId: string, organizationId: string, orgCode: string): Promise<void>;
+  revokeOrgAuthorization(authId: string): Promise<boolean>;
+
+  createOtpChallenge(data: {
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    userId?: string;
+    email: string;
+    phone: string;
+    organizationId?: string;
+    provider: string;
+    codeHash?: string;
+    expiresAt: Date;
+  }): Promise<OtpChallengeRecord>;
+  getOtpChallengeById(challengeId: string): Promise<OtpChallengeRecord | null>;
+  incrementOtpChallengeAttempts(challengeId: string): Promise<number>;
+  markOtpChallengeConsumed(challengeId: string): Promise<void>;
+  updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void>;
+
   // Organizations & Memberships
   getUserMemberships(userId: string): Promise<OrganizationMembership[]>;
   getOrganizationById(orgId: string): Promise<Organization | null>;
   getOrganizationBySlug(slug: string): Promise<Organization | null>;
-  createOrganization(data: { name: string; slug: string; timezone?: string }): Promise<Organization>;
+  getOrganizationByCode(orgCode: string): Promise<Organization | null>;
+  getOrganizationByCodeOrSlug(codeOrSlug: string): Promise<Organization | null>;
+  createOrganization(data: {
+    name: string;
+    slug: string;
+    orgCode?: string;
+    adminEmail?: string;
+    timezone?: string;
+    maxDevices?: number;
+    requireMfa?: boolean;
+  }): Promise<Organization>;
   updateOrganization(orgId: string, data: Partial<Organization>): Promise<Organization>;
   getOrgMembers(orgId: string): Promise<OrganizationMembership[]>;
   getMembership(orgId: string, userId: string): Promise<OrganizationMembership | null>;
@@ -150,6 +213,7 @@ export interface IDatabase {
   getCallEventById(orgId: string, eventId: string): Promise<CallEvent | null>;
   updateCallEventRecording(orgId: string, callId: string, data: {
     recordingUrl: string;
+    recordingStoragePath?: string;
     durationSeconds?: number;
     fileSize?: number;
     aiAnalysis?: CallAiAnalysis;
@@ -341,6 +405,7 @@ export interface IDatabase {
     outcome: ClientVisitOutcome;
     notes?: string;
     photoUrl?: string;
+    photoStoragePath?: string;
     durationMinutes?: number;
   }): Promise<ClientVisit>;
   getClientVisits(

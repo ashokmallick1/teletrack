@@ -36,6 +36,7 @@ export const Settings: React.FC = () => {
   const [timezone, setTimezone] = useState(activeOrg?.timezone || 'UTC');
   const [retentionDays, setRetentionDays] = useState(activeOrg?.retentionDays || 90);
   const [maskPhoneNumbers, setMaskPhoneNumbers] = useState(activeOrg?.maskPhoneNumbers || false);
+  const [requireMfa, setRequireMfa] = useState(activeOrg?.requireMfa !== false);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -63,6 +64,7 @@ export const Settings: React.FC = () => {
       setTimezone(activeOrg.timezone);
       setRetentionDays(activeOrg.retentionDays);
       setMaskPhoneNumbers(activeOrg.maskPhoneNumbers);
+      setRequireMfa(activeOrg.requireMfa !== false);
     }
     setAuditLogs([]);
     setWebhooks([]);
@@ -71,7 +73,7 @@ export const Settings: React.FC = () => {
     setTestResult(null);
     setTestWhatsAppStatus(null);
     setActionError(null);
-  }, [activeOrg?.id, activeOrg?.name, activeOrg?.timezone, activeOrg?.retentionDays, activeOrg?.maskPhoneNumbers]);
+  }, [activeOrg?.id, activeOrg?.name, activeOrg?.timezone, activeOrg?.retentionDays, activeOrg?.maskPhoneNumbers, activeOrg?.requireMfa]);
 
   const loadAuditLogs = async () => {
     try {
@@ -243,7 +245,8 @@ export const Settings: React.FC = () => {
         name,
         timezone,
         retentionDays: Number(retentionDays),
-        maskPhoneNumbers
+        maskPhoneNumbers,
+        requireMfa
       });
       await refreshAuthData();
       setSaveSuccess('Organization settings saved successfully!');
@@ -361,6 +364,28 @@ export const Settings: React.FC = () => {
             />
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Organization ID (Org ID)</label>
+              <input
+                type="text"
+                disabled
+                value={activeOrg?.orgCode || activeOrg?.slug || ''}
+                className="w-full px-3.5 py-2.5 rounded-lg border border-indigo-200 text-sm bg-indigo-50/70 text-indigo-800 font-mono font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Organization Admin Email</label>
+              <input
+                type="text"
+                disabled
+                value={activeOrg?.adminEmail || '—'}
+                className="w-full px-3.5 py-2.5 rounded-lg border border-slate-200 text-sm bg-slate-50 text-slate-600"
+              />
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-semibold uppercase text-slate-700 mb-1">Organization Slug</label>
             <input
@@ -401,6 +426,24 @@ export const Settings: React.FC = () => {
       {/* Privacy & Phone Number Masking */}
       {activeTab === 'privacy' && (
         <form onSubmit={handleSaveSettings} className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-sm space-y-6 max-w-2xl">
+          <div className="flex items-start justify-between gap-4 p-4 rounded-xl bg-indigo-50/60 border border-indigo-100">
+            <div>
+              <p className="font-semibold text-slate-900 text-sm">Require Twilio SMS Two-Factor Authentication (2FA)</p>
+              <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                When Twilio is configured on the server, all organization members with a registered mobile number must complete a 6-digit SMS OTP check on sign-in.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0 mt-1">
+              <input
+                type="checkbox"
+                checked={requireMfa}
+                onChange={e => setRequireMfa(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+            </label>
+          </div>
+
           <div className="flex items-start justify-between gap-4 p-4 rounded-xl bg-slate-50 border border-slate-100">
             <div>
               <p className="font-semibold text-slate-900 text-sm">Customer Phone Number Masking</p>

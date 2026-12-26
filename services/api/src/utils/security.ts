@@ -245,3 +245,46 @@ export function stripPasswordHash<T extends object | null | undefined>(
   const { passwordHash: _removed, ...safe } = profile as Record<string, unknown>;
   return safe as any;
 }
+
+/**
+ * Generate a unique human-readable Organization ID (e.g. ORG-ACME-4F92).
+ */
+export function generateOrgCode(nameOrSlug: string): string {
+  const cleanPrefix = (nameOrSlug || 'ORG')
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 4) || 'CORP';
+  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `ORG-${cleanPrefix}-${suffix}`;
+}
+
+/**
+ * Normalize raw phone numbers to E.164 format (+[country][number]).
+ */
+export function normalizeE164Phone(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/[\s\-().]/g, '');
+  if (/^\+[1-9]\d{7,14}$/.test(trimmed)) {
+    return trimmed;
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  const defaultPrefix = (process.env.DEFAULT_PHONE_COUNTRY_CODE || '+91').trim();
+  if (digits.length === 10 && /^\+[1-9]\d{0,3}$/.test(defaultPrefix)) {
+    return `${defaultPrefix}${digits}`;
+  }
+  if (digits.length >= 11 && digits.length <= 15) {
+    return `+${digits}`;
+  }
+  return null;
+}
+
+/**
+ * Check whether an email is bootstrapped via PREAPPROVED_ORG_ADMIN_EMAILS env var.
+ */
+export function isEnvPreapprovedOrgEmail(email: string): boolean {
+  const list = (process.env.PREAPPROVED_ORG_ADMIN_EMAILS || '')
+    .split(',')
+    .map(e => e.trim().toLowerCase())
+    .filter(Boolean);
+  return list.includes(email.trim().toLowerCase());
+}

@@ -5,7 +5,9 @@ import bcrypt from 'bcryptjs';
 import { getDatabase } from '../db';
 import { requireUserAuth, requireOrgMember, requireRole, requireDeviceAuth, isElevatedRole } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
-import { asyncHandler, getPublicUrls } from '../utils/security';
+import { asyncHandler, generateOrgCode, getPublicUrls, isEnvPreapprovedOrgEmail, normalizeE164Phone } from '../utils/security';
+import { verifyUserPassword } from './auth.routes';
+import { createSupabaseAuthUser, isSupabaseAuthEnabled } from '../services/supabase.service';
 import { DeviceEnrollmentRequest, DeviceEnrollmentResponse } from '@teletrack/shared-types';
 
 export const deviceRouter = Router();
@@ -170,12 +172,12 @@ deviceRouter.post(
     const db = getDatabase();
 
     const profile = await db.findProfileByIdentifier(data.email.trim());
-    if (!profile || !profile.passwordHash) {
+    if (!profile) {
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid employee User ID/Email or password' });
       return;
     }
 
-    const validPassword = await bcrypt.compare(data.password, profile.passwordHash);
+    const validPassword = await verifyUserPassword(profile, data.password);
     if (!validPassword) {
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid employee User ID/Email or password' });
       return;
@@ -185,9 +187,9 @@ deviceRouter.post(
     let activeMembership = memberships.find(m => m.isActive);
 
     if (data.orgCode && data.orgCode.trim()) {
-      const targetOrg = await db.getOrganizationBySlug(data.orgCode.trim());
+      const targetOrg = await db.getOrganizationByCodeOrSlug(data.orgCode.trim());
       if (!targetOrg) {
-        res.status(404).json({ error: 'Not Found', message: `Organization with code "${data.orgCode}" not found` });
+        res.status(404).json({ error: 'Not Found', message: `Organization with ID/code "${data.orgCode}" not found` });
         return;
       }
       const existingMem = memberships.find(m => m.organizationId === targetOrg.id && m.isActive);
@@ -265,7 +267,19 @@ deviceRouter.post(
       return;
     }
 
-    if (!data.organizationName || data.organizationName.trim().length < 2) {
+    // Enforce the same pre-approved org admin email allowlist on mobile org registration
+    const pendingAuth = await db.findPendingOrgAuthorization(cleanEmail);
+    const envApproved = isEnvPreapprovedOrgEmail(cleanEmail);
+    if (!pendingAuth && !envApproved) {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'This email address is not pre-approved to register a new organization. Contact the TeleTrack Super Admin.'
+      });
+      return;
+    }
+
+    const finalOrgName = String(data.organizationName || pendingAuth?.organizationName || '').trim();
+    if (finalOrgName.length < 2) {
       res.status(400).json({
         error: 'Bad Request',
         message: 'Company / Organization Name is required to create a new organization'
@@ -282,7 +296,27 @@ deviceRouter.post(
       return;
     }
 
-    const baseSlug = data.organizationName
+    const normalizedPhone = normalizeE164Phone(data.phone || pendingAuth?.phone) || undefined;
+    let supabaseUserId: string | undefined;
+    if (isSupabaseAuthEnabled()) {
+      const supaRes = await createSupabaseAuthUser({
+        email: cleanEmail,
+        password: data.password,
+        fullName: data.fullName.trim(),
+        phone: normalizedPhone,
+        metadata: { role: 'ORG_OWNER', organization_name: finalOrgName }
+      });
+      if (!supaRes.ok || !supaRes.userId) {
+        res.status(502).json({
+          error: 'Bad Gateway',
+          message: supaRes.error || 'Failed to provision organization owner in Supabase Auth'
+        });
+        return;
+      }
+      supabaseUserId = supaRes.userId;
+    }
+
+    const baseSlug = finalOrgName
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
@@ -290,16 +324,22 @@ deviceRouter.post(
     const finalSlug = existingSlug ? `${baseSlug}-${Math.floor(1000 + Math.random() * 9000)}` : baseSlug;
 
     const targetOrg = await db.createOrganization({
-      name: data.organizationName.trim(),
+      name: finalOrgName,
       slug: finalSlug,
-      timezone: 'Asia/Kolkata'
+      orgCode: generateOrgCode(finalOrgName),
+      adminEmail: cleanEmail,
+      timezone: 'Asia/Kolkata',
+      maxDevices: pendingAuth?.maxDevices ?? 25,
+      requireMfa: true
     });
 
     const passwordHash = await bcrypt.hash(data.password, 10);
     const profile = await db.createProfile({
       email: cleanEmail,
       fullName: data.fullName.trim(),
-      phone: data.phone,
+      phone: normalizedPhone,
+      mfaEnabled: Boolean(normalizedPhone),
+      supabaseUserId,
       passwordHash
     });
 
@@ -308,6 +348,10 @@ deviceRouter.post(
       userId: profile.id,
       role: 'ORG_OWNER'
     });
+
+    if (pendingAuth) {
+      await db.markOrgAuthorizationUsed(pendingAuth.id, targetOrg.id, targetOrg.orgCode);
+    }
 
     const device = await db.registerDevice({
       organizationId: targetOrg.id,

@@ -42,11 +42,12 @@ import {
   ClientVisit,
   ClientVisitOutcome,
   LiveAgentLocation,
-  FieldTrackingSummary
+  FieldTrackingSummary,
+  OrgAuthorization
 } from '@teletrack/shared-types';
 import crypto from 'crypto';
-import { IDatabase } from './types';
-import { maskPhoneNumber } from '../utils/security';
+import { IDatabase, OtpChallengeRecord } from './types';
+import { generateOrgCode, maskPhoneNumber } from '../utils/security';
 
 export interface QueryablePool {
   query(text: string, params?: any[]): Promise<{ rows: any[]; rowCount: number | null }>;
@@ -136,6 +137,9 @@ function mapProfile(r: any, includeHash = false): UserProfile & { passwordHash?:
     fullName: r.full_name,
     avatarUrl: r.avatar_url ?? undefined,
     phone: r.phone ?? undefined,
+    phoneVerified: Boolean(r.phone_verified),
+    mfaEnabled: r.mfa_enabled !== undefined ? Boolean(r.mfa_enabled) : true,
+    supabaseUserId: r.supabase_user_id ?? undefined,
     isSuperAdmin: Boolean(r.is_super_admin),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at)
@@ -149,15 +153,54 @@ function mapProfile(r: any, includeHash = false): UserProfile & { passwordHash?:
 function mapOrg(r: any): Organization {
   return {
     id: r.id,
+    orgCode: r.org_code || `ORG-${String(r.slug || 'CORP').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4)}-${String(r.id || '0000').replace(/-/g, '').slice(0, 4).toUpperCase()}`,
     name: r.name,
     slug: r.slug,
+    adminEmail: r.admin_email ?? undefined,
     logoUrl: r.logo_url ?? undefined,
     timezone: r.timezone || 'UTC',
     retentionDays: Number(r.retention_days ?? 90),
     maskPhoneNumbers: Boolean(r.mask_phone_numbers),
+    requireMfa: r.require_mfa !== undefined ? Boolean(r.require_mfa) : true,
     maxDevices: Number(r.max_devices ?? 10),
     createdAt: toIso(r.created_at),
     updatedAt: toIso(r.updated_at)
+  };
+}
+
+function mapOrgAuthorization(r: any): OrgAuthorization {
+  const isExpired = r.status === 'PENDING' && new Date(r.expires_at).getTime() <= Date.now();
+  return {
+    id: r.id,
+    adminEmail: r.admin_email,
+    organizationName: r.organization_name ?? undefined,
+    phone: r.phone ?? undefined,
+    maxDevices: Number(r.max_devices ?? 25),
+    status: isExpired ? 'EXPIRED' : r.status,
+    organizationId: r.organization_id ?? undefined,
+    orgCode: r.org_code ?? undefined,
+    authorizedBy: r.authorized_by,
+    expiresAt: toIso(r.expires_at),
+    usedAt: toOptIso(r.used_at),
+    createdAt: toIso(r.created_at)
+  };
+}
+
+function mapOtpChallenge(r: any): OtpChallengeRecord {
+  return {
+    id: r.id,
+    purpose: r.purpose,
+    userId: r.user_id ?? undefined,
+    email: r.email,
+    phone: r.phone,
+    organizationId: r.organization_id ?? undefined,
+    provider: r.provider || 'TWILIO_VERIFY',
+    codeHash: r.code_hash ?? undefined,
+    attempts: Number(r.attempts ?? 0),
+    maxAttempts: Number(r.max_attempts ?? 5),
+    expiresAt: toIso(r.expires_at),
+    consumedAt: toOptIso(r.consumed_at),
+    createdAt: toIso(r.created_at)
   };
 }
 
@@ -257,6 +300,7 @@ function mapCallEvent(r: any, maskNumbers: boolean): CallEvent {
     metadata: r.metadata || undefined,
     hasRecording: Boolean(r.has_recording),
     recordingUrl: r.recording_url ?? undefined,
+    recordingStoragePath: r.recording_storage_path ?? undefined,
     recordingDurationSeconds:
       r.recording_duration_seconds !== null && r.recording_duration_seconds !== undefined
         ? Number(r.recording_duration_seconds)
@@ -369,6 +413,7 @@ function mapVisit(r: any): ClientVisit {
     outcome: r.outcome,
     notes: r.notes ?? undefined,
     photoUrl: r.photo_url ?? undefined,
+    photoStoragePath: r.photo_storage_path ?? undefined,
     durationMinutes:
       r.duration_minutes !== null && r.duration_minutes !== undefined ? Number(r.duration_minutes) : undefined,
     createdAt: toIso(r.created_at)
@@ -418,12 +463,17 @@ export class PostgresDatabase implements IDatabase {
     return res.rows[0] ? mapProfile(res.rows[0], false) : null;
   }
 
+  async findProfileBySupabaseUserId(supabaseUserId: string): Promise<UserProfile | null> {
+    const res = await this.pool.query('SELECT * FROM profiles WHERE supabase_user_id = $1 LIMIT 1', [supabaseUserId]);
+    return res.rows[0] ? mapProfile(res.rows[0], false) : null;
+  }
+
   async createProfile(
     profile: Partial<UserProfile> & { email: string; fullName: string; passwordHash: string; username?: string }
   ): Promise<UserProfile> {
     const res = await this.pool.query(
-      `INSERT INTO profiles (email, username, full_name, avatar_url, phone, password_hash, is_super_admin)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO profiles (email, username, full_name, avatar_url, phone, phone_verified, mfa_enabled, supabase_user_id, password_hash, is_super_admin)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        RETURNING *`,
       [
         profile.email.trim().toLowerCase(),
@@ -431,11 +481,34 @@ export class PostgresDatabase implements IDatabase {
         profile.fullName,
         profile.avatarUrl ?? null,
         profile.phone ?? null,
+        Boolean(profile.phoneVerified),
+        profile.mfaEnabled !== false,
+        profile.supabaseUserId ?? null,
         profile.passwordHash,
         Boolean(profile.isSuperAdmin)
       ]
     );
     return mapProfile(res.rows[0], false);
+  }
+
+  async updateProfile(
+    userId: string,
+    data: { phone?: string; phoneVerified?: boolean; mfaEnabled?: boolean; supabaseUserId?: string; fullName?: string }
+  ): Promise<UserProfile | null> {
+    const fields: string[] = [];
+    const values: any[] = [];
+    if (data.phone !== undefined) { values.push(data.phone); fields.push(`phone = $${values.length}`); }
+    if (data.phoneVerified !== undefined) { values.push(data.phoneVerified); fields.push(`phone_verified = $${values.length}`); }
+    if (data.mfaEnabled !== undefined) { values.push(data.mfaEnabled); fields.push(`mfa_enabled = $${values.length}`); }
+    if (data.supabaseUserId !== undefined) { values.push(data.supabaseUserId); fields.push(`supabase_user_id = $${values.length}`); }
+    if (data.fullName !== undefined) { values.push(data.fullName); fields.push(`full_name = $${values.length}`); }
+    if (fields.length === 0) return this.findProfileById(userId);
+    values.push(userId);
+    const res = await this.pool.query(
+      `UPDATE profiles SET ${fields.join(', ')}, updated_at = NOW() WHERE id = $${values.length} RETURNING *`,
+      values
+    );
+    return res.rows[0] ? mapProfile(res.rows[0], false) : null;
   }
 
   async updateProfilePassword(userId: string, passwordHash: string): Promise<boolean> {
@@ -446,13 +519,127 @@ export class PostgresDatabase implements IDatabase {
     return (res.rowCount ?? 0) > 0;
   }
 
+  // Org Admin Pre-Approval Allowlist & OTP Challenges
+  async listOrgAuthorizations(): Promise<OrgAuthorization[]> {
+    const res = await this.pool.query('SELECT * FROM org_authorizations ORDER BY created_at DESC');
+    return res.rows.map(mapOrgAuthorization);
+  }
+
+  async findPendingOrgAuthorization(email: string): Promise<OrgAuthorization | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM org_authorizations
+       WHERE LOWER(admin_email) = LOWER($1) AND status = 'PENDING' AND expires_at > NOW()
+       LIMIT 1`,
+      [email.trim()]
+    );
+    return res.rows[0] ? mapOrgAuthorization(res.rows[0]) : null;
+  }
+
+  async createOrgAuthorization(data: {
+    adminEmail: string;
+    organizationName?: string;
+    phone?: string;
+    maxDevices?: number;
+    authorizedBy: string;
+    expiresAt: Date;
+  }): Promise<OrgAuthorization> {
+    await this.pool.query(
+      `UPDATE org_authorizations SET status = 'REVOKED'
+       WHERE LOWER(admin_email) = LOWER($1) AND status = 'PENDING'`,
+      [data.adminEmail.trim()]
+    );
+    const res = await this.pool.query(
+      `INSERT INTO org_authorizations (admin_email, organization_name, phone, max_devices, status, authorized_by, expires_at)
+       VALUES ($1, $2, $3, $4, 'PENDING', $5, $6)
+       RETURNING *`,
+      [
+        data.adminEmail.trim().toLowerCase(),
+        data.organizationName ?? null,
+        data.phone ?? null,
+        data.maxDevices ?? 25,
+        data.authorizedBy,
+        data.expiresAt.toISOString()
+      ]
+    );
+    return mapOrgAuthorization(res.rows[0]);
+  }
+
+  async markOrgAuthorizationUsed(authId: string, organizationId: string, orgCode: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE org_authorizations
+       SET status = 'USED', organization_id = $1, org_code = $2, used_at = NOW()
+       WHERE id = $3`,
+      [organizationId, orgCode, authId]
+    );
+  }
+
+  async revokeOrgAuthorization(authId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE org_authorizations SET status = 'REVOKED' WHERE id = $1 AND status = 'PENDING'`,
+      [authId]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async createOtpChallenge(data: {
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    userId?: string;
+    email: string;
+    phone: string;
+    organizationId?: string;
+    provider: string;
+    codeHash?: string;
+    expiresAt: Date;
+  }): Promise<OtpChallengeRecord> {
+    const res = await this.pool.query(
+      `INSERT INTO auth_otp_challenges (purpose, user_id, email, phone, organization_id, provider, code_hash, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       RETURNING *`,
+      [
+        data.purpose,
+        data.userId ?? null,
+        data.email.trim().toLowerCase(),
+        data.phone,
+        data.organizationId ?? null,
+        data.provider,
+        data.codeHash ?? null,
+        data.expiresAt.toISOString()
+      ]
+    );
+    return mapOtpChallenge(res.rows[0]);
+  }
+
+  async getOtpChallengeById(challengeId: string): Promise<OtpChallengeRecord | null> {
+    const res = await this.pool.query('SELECT * FROM auth_otp_challenges WHERE id = $1 LIMIT 1', [challengeId]);
+    return res.rows[0] ? mapOtpChallenge(res.rows[0]) : null;
+  }
+
+  async incrementOtpChallengeAttempts(challengeId: string): Promise<number> {
+    const res = await this.pool.query(
+      'UPDATE auth_otp_challenges SET attempts = attempts + 1 WHERE id = $1 RETURNING attempts',
+      [challengeId]
+    );
+    return Number(res.rows[0]?.attempts ?? 0);
+  }
+
+  async markOtpChallengeConsumed(challengeId: string): Promise<void> {
+    await this.pool.query('UPDATE auth_otp_challenges SET consumed_at = NOW() WHERE id = $1', [challengeId]);
+  }
+
+  async updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void> {
+    await this.pool.query(
+      'UPDATE auth_otp_challenges SET code_hash = $1, expires_at = $2, attempts = 0 WHERE id = $3',
+      [codeHash ?? null, expiresAt.toISOString(), challengeId]
+    );
+  }
+
   // Organizations & Memberships
   async getUserMemberships(userId: string): Promise<OrganizationMembership[]> {
     const res = await this.pool.query(
       `SELECT m.*,
-              o.id AS o_id, o.name AS o_name, o.slug AS o_slug, o.logo_url AS o_logo_url,
-              o.timezone AS o_timezone, o.retention_days AS o_retention_days,
-              o.mask_phone_numbers AS o_mask_phone_numbers, o.max_devices AS o_max_devices,
+              o.id AS o_id, o.org_code AS o_org_code, o.name AS o_name, o.slug AS o_slug, o.admin_email AS o_admin_email,
+              o.logo_url AS o_logo_url, o.timezone AS o_timezone, o.retention_days AS o_retention_days,
+              o.mask_phone_numbers AS o_mask_phone_numbers, o.require_mfa AS o_require_mfa, o.max_devices AS o_max_devices,
               o.created_at AS o_created_at, o.updated_at AS o_updated_at,
               t.id AS t_id, t.name AS t_name, t.description AS t_description,
               t.created_at AS t_created_at, t.updated_at AS t_updated_at,
@@ -497,12 +684,15 @@ export class PostgresDatabase implements IDatabase {
       organization: r.o_id
         ? {
             id: r.o_id,
+            orgCode: r.o_org_code || `ORG-${String(r.o_slug || 'CORP').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4)}-${String(r.o_id || '0000').replace(/-/g, '').slice(0, 4).toUpperCase()}`,
             name: r.o_name,
             slug: r.o_slug,
+            adminEmail: r.o_admin_email ?? undefined,
             logoUrl: r.o_logo_url ?? undefined,
             timezone: r.o_timezone || 'UTC',
             retentionDays: Number(r.o_retention_days ?? 90),
             maskPhoneNumbers: Boolean(r.o_mask_phone_numbers),
+            requireMfa: r.o_require_mfa !== undefined ? Boolean(r.o_require_mfa) : true,
             maxDevices: Number(r.o_max_devices ?? 10),
             createdAt: toIso(r.o_created_at),
             updatedAt: toIso(r.o_updated_at)
@@ -533,12 +723,43 @@ export class PostgresDatabase implements IDatabase {
     return res.rows[0] ? mapOrg(res.rows[0]) : null;
   }
 
-  async createOrganization(data: { name: string; slug: string; timezone?: string }): Promise<Organization> {
+  async getOrganizationByCode(orgCode: string): Promise<Organization | null> {
+    const res = await this.pool.query('SELECT * FROM organizations WHERE UPPER(org_code) = UPPER($1) LIMIT 1', [orgCode.trim()]);
+    return res.rows[0] ? mapOrg(res.rows[0]) : null;
+  }
+
+  async getOrganizationByCodeOrSlug(codeOrSlug: string): Promise<Organization | null> {
+    const clean = codeOrSlug.trim();
     const res = await this.pool.query(
-      `INSERT INTO organizations (name, slug, timezone)
-       VALUES ($1, $2, $3)
+      'SELECT * FROM organizations WHERE UPPER(org_code) = UPPER($1) OR LOWER(slug) = LOWER($1) LIMIT 1',
+      [clean]
+    );
+    return res.rows[0] ? mapOrg(res.rows[0]) : null;
+  }
+
+  async createOrganization(data: {
+    name: string;
+    slug: string;
+    orgCode?: string;
+    adminEmail?: string;
+    timezone?: string;
+    maxDevices?: number;
+    requireMfa?: boolean;
+  }): Promise<Organization> {
+    const orgCode = (data.orgCode || generateOrgCode(data.slug || data.name)).toUpperCase();
+    const res = await this.pool.query(
+      `INSERT INTO organizations (org_code, name, slug, admin_email, timezone, max_devices, require_mfa)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [data.name, data.slug.toLowerCase(), data.timezone || 'UTC']
+      [
+        orgCode,
+        data.name,
+        data.slug.toLowerCase(),
+        data.adminEmail?.trim().toLowerCase() ?? null,
+        data.timezone || 'UTC',
+        data.maxDevices ?? 25,
+        data.requireMfa !== false
+      ]
     );
     return mapOrg(res.rows[0]);
   }
@@ -552,6 +773,7 @@ export class PostgresDatabase implements IDatabase {
       ['timezone', 'timezone'],
       ['retentionDays', 'retention_days'],
       ['maskPhoneNumbers', 'mask_phone_numbers'],
+      ['requireMfa', 'require_mfa'],
       ['maxDevices', 'max_devices']
     ];
     for (const [k, col] of map) {
@@ -628,9 +850,9 @@ export class PostgresDatabase implements IDatabase {
   async getMembership(orgId: string, userId: string): Promise<OrganizationMembership | null> {
     const res = await this.pool.query(
       `SELECT m.*,
-              o.id AS o_id, o.name AS o_name, o.slug AS o_slug, o.logo_url AS o_logo_url,
-              o.timezone AS o_timezone, o.retention_days AS o_retention_days,
-              o.mask_phone_numbers AS o_mask_phone_numbers, o.max_devices AS o_max_devices,
+              o.id AS o_id, o.org_code AS o_org_code, o.name AS o_name, o.slug AS o_slug, o.admin_email AS o_admin_email,
+              o.logo_url AS o_logo_url, o.timezone AS o_timezone, o.retention_days AS o_retention_days,
+              o.mask_phone_numbers AS o_mask_phone_numbers, o.require_mfa AS o_require_mfa, o.max_devices AS o_max_devices,
               o.created_at AS o_created_at, o.updated_at AS o_updated_at,
               t.id AS t_id, t.name AS t_name, t.description AS t_description,
               t.created_at AS t_created_at, t.updated_at AS t_updated_at,
@@ -1132,19 +1354,21 @@ export class PostgresDatabase implements IDatabase {
   async updateCallEventRecording(
     orgId: string,
     callId: string,
-    data: { recordingUrl: string; durationSeconds?: number; fileSize?: number; aiAnalysis?: CallAiAnalysis }
+    data: { recordingUrl: string; recordingStoragePath?: string; durationSeconds?: number; fileSize?: number; aiAnalysis?: CallAiAnalysis }
   ): Promise<CallEvent | null> {
     const res = await this.pool.query(
       `UPDATE call_events
        SET has_recording = TRUE,
            recording_url = $1,
-           recording_duration_seconds = COALESCE($2, recording_duration_seconds),
-           recording_file_size = COALESCE($3, recording_file_size),
-           ai_analysis = COALESCE($4::jsonb, ai_analysis)
-       WHERE organization_id = $5 AND id = $6
+           recording_storage_path = COALESCE($2, recording_storage_path),
+           recording_duration_seconds = COALESCE($3, recording_duration_seconds),
+           recording_file_size = COALESCE($4, recording_file_size),
+           ai_analysis = COALESCE($5::jsonb, ai_analysis)
+       WHERE organization_id = $6 AND id = $7
        RETURNING id`,
       [
         data.recordingUrl,
+        data.recordingStoragePath ?? null,
         data.durationSeconds ?? null,
         data.fileSize ?? null,
         data.aiAnalysis ? JSON.stringify(data.aiAnalysis) : null,
@@ -2601,13 +2825,14 @@ export class PostgresDatabase implements IDatabase {
     outcome: ClientVisitOutcome;
     notes?: string;
     photoUrl?: string;
+    photoStoragePath?: string;
     durationMinutes?: number;
   }): Promise<ClientVisit> {
     const res = await this.pool.query(
       `INSERT INTO client_visits (
          organization_id, employee_id, client_name, client_phone, company,
-         address, latitude, longitude, outcome, notes, photo_url, checked_in_at, duration_minutes
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         address, latitude, longitude, outcome, notes, photo_url, photo_storage_path, checked_in_at, duration_minutes
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
        RETURNING *`,
       [
         data.organizationId,
@@ -2621,6 +2846,7 @@ export class PostgresDatabase implements IDatabase {
         data.outcome,
         data.notes ?? null,
         data.photoUrl ?? null,
+        data.photoStoragePath ?? null,
         data.visitTime || new Date().toISOString(),
         data.durationMinutes ?? null
       ]

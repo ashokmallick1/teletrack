@@ -1,4 +1,8 @@
 import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import multer from 'multer';
 import { z } from 'zod';
 import { getDatabase } from '../db';
 import {
@@ -9,8 +13,41 @@ import {
 } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
 import { asyncHandler } from '../utils/security';
+import {
+  createSupabaseSignedUrl,
+  getSupabaseConfig,
+  isSupabaseStorageEnabled,
+  uploadToSupabaseStorage
+} from '../services/supabase.service';
 
 export const trackingRouter = Router();
+
+const VISITS_UPLOADS_DIR = path.resolve(
+  process.env.VISITS_UPLOADS_DIR || path.join(process.cwd(), 'uploads', 'visits')
+);
+if (!fs.existsSync(VISITS_UPLOADS_DIR)) {
+  fs.mkdirSync(VISITS_UPLOADS_DIR, { recursive: true });
+}
+
+const ALLOWED_IMAGE_MIME: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp'
+};
+
+const uploadVisitPhoto = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB max
+  fileFilter: (_req, file, cb) => {
+    const mime = (file.mimetype || '').toLowerCase();
+    if (!ALLOWED_IMAGE_MIME[mime]) {
+      cb(new Error('Only JPEG, PNG, and WebP images are supported for visit proof photos'));
+      return;
+    }
+    cb(null, true);
+  }
+});
 
 const latSchema = z.number().finite().min(-90).max(90);
 const lngSchema = z.number().finite().min(-180).max(180);
@@ -60,13 +97,14 @@ const createVisitSchema = z.object({
   address: z.string().max(400).optional(),
   outcome: z.enum(['INTERESTED', 'FOLLOW_UP_REQUIRED', 'CLOSED_WON', 'NOT_AVAILABLE', 'NOT_INTERESTED']),
   notes: z.string().max(2000).optional(),
-  photoUrl: z.string().max(1024).optional(),
+  photoUrl: z.string().max(2048).optional(),
+  photoStoragePath: z.string().max(512).optional(),
   durationMinutes: z.number().int().min(0).max(1440).optional()
 });
 
 /**
  * Resolve employeeId strictly scoped to the caller's role & organization.
- * Devices and EMPLOYEE role callers may only act on their own employeeId.
+ * Devices and EXECUTIVE / EMPLOYEE role callers may only act on their own employeeId.
  */
 async function resolveTargetEmployeeId(
   req: Request,
@@ -312,6 +350,82 @@ trackingRouter.get(
 );
 
 /**
+ * POST /api/v1/tracking/visits/upload-photo
+ * Upload a client visit proof photo to private Supabase Storage (or local fallback).
+ */
+trackingRouter.post(
+  '/visits/upload-photo',
+  requireDeviceOrUserAuth,
+  uploadVisitPhoto.single('photo'),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    if (!req.file) {
+      res.status(400).json({ error: 'Bad Request', message: 'Image file field "photo" is required' });
+      return;
+    }
+
+    const resolved = await resolveTargetEmployeeId(req, req.body?.employeeId);
+    if (!resolved.employeeId) {
+      res.status(resolved.status || 403).json({ error: 'Forbidden', message: resolved.error });
+      return;
+    }
+
+    const orgId = req.device?.organizationId || req.organizationId!;
+    const mime = req.file.mimetype.toLowerCase();
+    const ext = ALLOWED_IMAGE_MIME[mime] || '.jpg';
+    const fileId = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}${ext}`;
+
+    if (isSupabaseStorageEnabled()) {
+      const { visitPhotosBucket } = getSupabaseConfig();
+      const objectPath = `${orgId}/${resolved.employeeId}/${fileId}`;
+      const uploadRes = await uploadToSupabaseStorage(visitPhotosBucket, objectPath, req.file.buffer, mime);
+      if (uploadRes.ok && uploadRes.path) {
+        const signedUrl = await createSupabaseSignedUrl(visitPhotosBucket, uploadRes.path, 300);
+        res.status(201).json({
+          success: true,
+          storage: 'supabase',
+          photoStoragePath: uploadRes.path,
+          photoUrl: signedUrl || undefined
+        });
+        return;
+      }
+    }
+
+    const localName = `visit_${orgId}_${fileId}`;
+    const localPath = path.join(VISITS_UPLOADS_DIR, localName);
+    fs.writeFileSync(localPath, req.file.buffer);
+    res.status(201).json({
+      success: true,
+      storage: 'local',
+      photoStoragePath: localName,
+      photoUrl: `/api/v1/tracking/visits/photo/${encodeURIComponent(localName)}`
+    });
+  })
+);
+
+/**
+ * GET /api/v1/tracking/visits/photo/:filename
+ * Tenant-scoped access to locally stored visit proof photos.
+ */
+trackingRouter.get(
+  '/visits/photo/:filename',
+  requireUserAuth,
+  requireOrgMember,
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const safeName = path.basename(req.params.filename || '');
+    if (!safeName || safeName !== req.params.filename || !safeName.startsWith(`visit_${req.organizationId!}_`)) {
+      res.status(403).json({ error: 'Forbidden', message: 'Access denied to this visit photo' });
+      return;
+    }
+    const targetPath = path.resolve(VISITS_UPLOADS_DIR, safeName);
+    if (!targetPath.startsWith(VISITS_UPLOADS_DIR + path.sep) || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Not Found', message: 'Visit photo not found' });
+      return;
+    }
+    res.sendFile(targetPath);
+  })
+);
+
+/**
  * POST /api/v1/tracking/visits (supports device API key OR user JWT)
  */
 trackingRouter.post(
@@ -340,6 +454,7 @@ trackingRouter.post(
       outcome: req.body.outcome,
       notes: req.body.notes,
       photoUrl: req.body.photoUrl,
+      photoStoragePath: req.body.photoStoragePath,
       durationMinutes: req.body.durationMinutes
     });
 
@@ -361,6 +476,22 @@ trackingRouter.get(
     const date = typeof req.query.date === 'string' ? req.query.date : undefined;
 
     const visits = await db.getClientVisits(req.organizationId!, { employeeId, date });
+
+    if (isSupabaseStorageEnabled()) {
+      const { visitPhotosBucket } = getSupabaseConfig();
+      const enriched = await Promise.all(
+        visits.map(async v => {
+          if (v.photoStoragePath && v.photoStoragePath.includes('/')) {
+            const signed = await createSupabaseSignedUrl(visitPhotosBucket, v.photoStoragePath, 300);
+            if (signed) return { ...v, photoUrl: signed };
+          }
+          return v;
+        })
+      );
+      res.json({ success: true, data: enriched });
+      return;
+    }
+
     res.json({ success: true, data: visits });
   })
 );

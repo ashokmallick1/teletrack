@@ -170,20 +170,32 @@ async function main() {
     }
 
     const profileIds = new Set<string>();
+    const seenUsernames = new Set<string>();
     for (const u of profiles as any[]) {
       const id = toUuid(u.id)!;
       profileIds.add(id);
+      let finalUsername: string | null = u.username ? String(u.username).toLowerCase().trim() : null;
+      if (finalUsername && seenUsernames.has(finalUsername)) {
+        const domainPart = String(u.email || '').split('@')[1]?.split('.')[0]?.replace(/[^a-z0-9]/gi, '').toLowerCase();
+        const candidate = domainPart ? `${finalUsername}_${domainPart}` : `${finalUsername}_${id.slice(0, 4)}`;
+        finalUsername = seenUsernames.has(candidate) ? `${finalUsername}_${id.slice(0, 6)}` : candidate;
+      }
+      if (finalUsername) seenUsernames.add(finalUsername);
+
       const r = await client.query(
-        `INSERT INTO profiles (id, email, username, full_name, avatar_url, phone, password_hash, is_super_admin, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        `INSERT INTO profiles (id, email, username, full_name, avatar_url, phone, phone_verified, mfa_enabled, supabase_user_id, password_hash, is_super_admin, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (id) DO NOTHING`,
         [
           id,
           String(u.email).toLowerCase(),
-          u.username ? String(u.username).toLowerCase() : null,
+          finalUsername,
           u.fullName,
           u.avatarUrl ?? null,
           u.phone ?? null,
+          Boolean(u.phoneVerified),
+          u.mfaEnabled !== false,
+          u.supabaseUserId ? toUuid(u.supabaseUserId) : null,
           u.passwordHash ?? null,
           Boolean(u.isSuperAdmin),
           u.createdAt || new Date().toISOString(),
@@ -197,13 +209,15 @@ async function main() {
     for (const o of orgs as any[]) {
       const id = toUuid(o.id)!;
       orgIds.add(id);
+      const fallbackOrgCode = `ORG-${String(o.slug || o.name || 'CORP').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) || 'CORP'}-${id.replace(/-/g, '').slice(0, 4).toUpperCase()}`;
       const r = await client.query(
-        `INSERT INTO organizations (id, name, slug, logo_url, timezone, retention_days, mask_phone_numbers, max_devices, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        `INSERT INTO organizations (id, org_code, name, slug, admin_email, logo_url, timezone, retention_days, mask_phone_numbers, require_mfa, max_devices, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT (id) DO NOTHING`,
         [
-          id, o.name, String(o.slug).toLowerCase(), o.logoUrl ?? null, o.timezone || 'UTC',
-          o.retentionDays ?? 90, Boolean(o.maskPhoneNumbers), o.maxDevices ?? 10,
+          id, o.orgCode || fallbackOrgCode, o.name, String(o.slug).toLowerCase(), o.adminEmail ? String(o.adminEmail).toLowerCase() : null,
+          o.logoUrl ?? null, o.timezone || 'UTC',
+          o.retentionDays ?? 90, Boolean(o.maskPhoneNumbers), o.requireMfa !== false, o.maxDevices ?? 10,
           o.createdAt || new Date().toISOString(), o.updatedAt || new Date().toISOString()
         ]
       );
@@ -345,6 +359,7 @@ async function main() {
       bump('leads', r.rowCount);
     }
 
+    const callEventRows: any[][] = [];
     for (const c of callEvents as any[]) {
       const orgId = toUuid(c.organizationId);
       const devId = toUuid(c.deviceId);
@@ -352,24 +367,43 @@ async function main() {
       if (!orgId || !orgIds.has(orgId) || !devId || !deviceIds.has(devId) || !empId || !memIds.has(empId)) continue;
       const leadId = c.leadId ? toUuid(c.leadId) : null;
       const batchId = c.syncBatchId ? toUuid(c.syncBatchId) : null;
+      callEventRows.push([
+        toUuid(c.id), orgId, devId, empId, c.sourceCallId, c.direction, c.durationSeconds ?? 0,
+        c.startedAt, c.endedAt ?? null, c.outcome, c.outcomeConfidence ?? 1, c.rawPhoneNumber,
+        c.simSlot ?? null, c.simCarrier ?? null, c.phoneAccount ?? null,
+        leadId && leadIds.has(leadId) ? leadId : null, c.dataSource || 'NATIVE_CALL_LOG',
+        batchId && batchIds.has(batchId) ? batchId : null, JSON.stringify(c.metadata || {}),
+        Boolean(c.hasRecording), c.recordingUrl ?? null, c.recordingStoragePath ?? null,
+        c.recordingDurationSeconds ?? null, c.recordingFileSize ?? null,
+        c.aiAnalysis ? JSON.stringify(c.aiAnalysis) : null, c.createdAt || new Date().toISOString()
+      ]);
+    }
+
+    const CHUNK_SIZE = 200;
+    const COLS = 26;
+    for (let offset = 0; offset < callEventRows.length; offset += CHUNK_SIZE) {
+      const chunk = callEventRows.slice(offset, offset + CHUNK_SIZE);
+      const params: any[] = [];
+      const placeholders: string[] = [];
+      for (let i = 0; i < chunk.length; i++) {
+        const base = i * COLS;
+        const rowPh: string[] = [];
+        for (let col = 1; col <= COLS; col++) {
+          const idx = base + col;
+          rowPh.push(col === 19 || col === 25 ? `$${idx}::jsonb` : `$${idx}`);
+        }
+        placeholders.push(`(${rowPh.join(',')})`);
+        params.push(...chunk[i]);
+      }
       const r = await client.query(
         `INSERT INTO call_events (
            id, organization_id, device_id, employee_id, source_call_id, direction, duration_seconds,
            started_at, ended_at, outcome, outcome_confidence, raw_phone_number, sim_slot, sim_carrier,
            phone_account, lead_id, data_source, sync_batch_id, metadata, has_recording, recording_url,
-           recording_duration_seconds, recording_file_size, ai_analysis, created_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,$20,$21,$22,$23,$24::jsonb,$25)
+           recording_storage_path, recording_duration_seconds, recording_file_size, ai_analysis, created_at
+         ) VALUES ${placeholders.join(',')}
          ON CONFLICT (organization_id, device_id, source_call_id) DO NOTHING`,
-        [
-          toUuid(c.id), orgId, devId, empId, c.sourceCallId, c.direction, c.durationSeconds ?? 0,
-          c.startedAt, c.endedAt ?? null, c.outcome, c.outcomeConfidence ?? 1, c.rawPhoneNumber,
-          c.simSlot ?? null, c.simCarrier ?? null, c.phoneAccount ?? null,
-          leadId && leadIds.has(leadId) ? leadId : null, c.dataSource || 'NATIVE_CALL_LOG',
-          batchId && batchIds.has(batchId) ? batchId : null, JSON.stringify(c.metadata || {}),
-          Boolean(c.hasRecording), c.recordingUrl ?? null, c.recordingDurationSeconds ?? null,
-          c.recordingFileSize ?? null, c.aiAnalysis ? JSON.stringify(c.aiAnalysis) : null,
-          c.createdAt || new Date().toISOString()
-        ]
+        params
       );
       bump('call_events', r.rowCount);
     }
@@ -591,14 +625,14 @@ async function main() {
       const r = await client.query(
         `INSERT INTO client_visits (
            id, organization_id, employee_id, client_name, client_phone, company, address,
-           latitude, longitude, outcome, notes, photo_url, checked_in_at, duration_minutes, created_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+           latitude, longitude, outcome, notes, photo_url, photo_storage_path, checked_in_at, duration_minutes, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          ON CONFLICT (id) DO NOTHING`,
         [
           toUuid(v.id), orgId, empId, v.clientName, v.phoneNumber ?? null, v.companyName ?? null,
           v.address ?? null, v.latitude, v.longitude, v.outcome || 'PENDING', v.notes ?? null,
-          v.photoUrl ?? null, v.visitTime || new Date().toISOString(), v.durationMinutes ?? null,
-          v.createdAt || new Date().toISOString()
+          v.photoUrl ?? null, v.photoStoragePath ?? null, v.visitTime || new Date().toISOString(),
+          v.durationMinutes ?? null, v.createdAt || new Date().toISOString()
         ]
       );
       bump('client_visits', r.rowCount);

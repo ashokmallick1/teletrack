@@ -43,7 +43,10 @@ import {
   CheckInRequest,
   CheckOutRequest,
   IngestLocationPingsRequest,
-  CreateClientVisitRequest
+  CreateClientVisitRequest,
+  OrgAuthorization,
+  AuthCapabilities,
+  AuthLoginResponse
 } from '@teletrack/shared-types';
 
 export interface ApiClientOptions {
@@ -131,6 +134,54 @@ export class TeleTrackApiClient {
   }
 
   // Auth & Org
+  async getAuthConfig(): Promise<AuthCapabilities> {
+    return this.request('/api/v1/auth/config');
+  }
+
+  async checkOrgEmail(email: string): Promise<{
+    authorized: boolean;
+    alreadyRegistered?: boolean;
+    organizationName?: string;
+    maskedPhone?: string;
+    otpRequired: boolean;
+    expiresAt?: string;
+    message?: string;
+  }> {
+    return this.request('/api/v1/auth/check-org-email', {
+      method: 'POST',
+      body: JSON.stringify({ email })
+    });
+  }
+
+  async sendSignupOtp(email: string, phone?: string): Promise<{
+    challengeId: string;
+    maskedPhone: string;
+    expiresInSeconds: number;
+  }> {
+    return this.request('/api/v1/auth/signup/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, ...(phone ? { phone } : {}) })
+    });
+  }
+
+  async verifyLoginOtp(challengeToken: string, code: string): Promise<AuthLoginResponse> {
+    return this.request('/api/v1/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ challengeToken, code })
+    });
+  }
+
+  async resendLoginOtp(challengeToken: string): Promise<{
+    challengeToken: string;
+    maskedPhone: string;
+    expiresInSeconds: number;
+  }> {
+    return this.request('/api/v1/auth/resend-otp', {
+      method: 'POST',
+      body: JSON.stringify({ challengeToken })
+    });
+  }
+
   async getMe(): Promise<{ user: UserProfile; memberships: OrganizationMembership[] }> {
     return this.request('/api/v1/auth/me');
   }
@@ -162,7 +213,18 @@ export class TeleTrackApiClient {
     });
   }
 
-  async updateEmployee(membershipId: string, data: { role?: UserRole; teamId?: string | null; employeeCode?: string; password?: string; isActive?: boolean }): Promise<OrganizationMembership> {
+  async updateEmployee(
+    membershipId: string,
+    data: {
+      role?: UserRole;
+      teamId?: string | null;
+      employeeCode?: string;
+      phone?: string;
+      mfaEnabled?: boolean;
+      password?: string;
+      isActive?: boolean;
+    }
+  ): Promise<OrganizationMembership> {
     return this.request(`/api/v1/employees/${membershipId}`, {
       method: 'PATCH',
       body: JSON.stringify(data)
@@ -389,6 +451,29 @@ export class TeleTrackApiClient {
     return this.request('/api/v1/admin/usage');
   }
 
+  async getAdminOrgAuthorizations(): Promise<OrgAuthorization[]> {
+    return this.request('/api/v1/admin/org-authorizations');
+  }
+
+  async createAdminOrgAuthorization(data: {
+    adminEmail: string;
+    organizationName?: string;
+    phone?: string;
+    maxDevices?: number;
+    expiresInDays?: number;
+  }): Promise<OrgAuthorization> {
+    return this.request('/api/v1/admin/org-authorizations', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  }
+
+  async revokeAdminOrgAuthorization(authId: string): Promise<{ success: boolean; message: string }> {
+    return this.request(`/api/v1/admin/org-authorizations/${authId}/revoke`, {
+      method: 'POST'
+    });
+  }
+
   // Desktop & Productivity
   async getDesktopDevices(): Promise<DesktopDevice[]> {
     return this.request('/api/v1/desktop/devices');
@@ -599,6 +684,18 @@ export class TeleTrackApiClient {
     return this.request('/api/v1/tracking/visits', {
       method: 'POST',
       body: JSON.stringify(data)
+    });
+  }
+
+  async uploadVisitPhoto(formData: FormData): Promise<{
+    success: boolean;
+    storage: 'supabase' | 'local';
+    photoStoragePath: string;
+    photoUrl?: string;
+  }> {
+    return this.request('/api/v1/tracking/visits/upload-photo', {
+      method: 'POST',
+      body: formData
     });
   }
 

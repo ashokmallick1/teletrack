@@ -3,14 +3,15 @@ import { z } from 'zod';
 import { getDatabase } from '../db';
 import { requireUserAuth, requireOrgMember, requireRole } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
-import { asyncHandler } from '../utils/security';
+import { asyncHandler, generateOrgCode, isEnvPreapprovedOrgEmail } from '../utils/security';
 
 export const orgRouter = Router();
 
 const createOrgSchema = z.object({
   name: z.string().min(2).max(160),
   slug: z.string().min(2).max(80).regex(/^[a-z0-9-]+$/i).optional(),
-  timezone: z.string().max(64).optional()
+  timezone: z.string().max(64).optional(),
+  adminEmail: z.string().email().max(200).optional()
 });
 
 const updateOrgSchema = z.object({
@@ -18,6 +19,7 @@ const updateOrgSchema = z.object({
   timezone: z.string().max(64).optional(),
   retentionDays: z.number().int().min(7).max(365).optional(),
   maskPhoneNumbers: z.boolean().optional(),
+  requireMfa: z.boolean().optional(),
   maxDevices: z.number().int().min(1).max(10000).optional()
 });
 
@@ -59,8 +61,19 @@ orgRouter.post(
   requireUserAuth,
   validateBody(createOrgSchema),
   asyncHandler(async (req: Request, res: Response): Promise<void> => {
-    const { name, slug, timezone } = req.body;
+    const { name, slug, timezone, adminEmail } = req.body;
     const db = getDatabase();
+
+    // Prevent bypassing the pre-approved org admin email allowlist
+    const pendingAuth = await db.findPendingOrgAuthorization(req.user!.email);
+    const envApproved = isEnvPreapprovedOrgEmail(req.user!.email);
+    if (!req.user!.isSuperAdmin && !pendingAuth && !envApproved) {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Creating a new organization requires pre-approval from the TeleTrack platform administrator.'
+      });
+      return;
+    }
 
     const baseSlug = (slug || name)
       .toLowerCase()
@@ -68,10 +81,16 @@ orgRouter.post(
       .replace(/(^-|-$)/g, '');
     const existing = await db.getOrganizationBySlug(baseSlug);
     const finalSlug = existing ? `${baseSlug}-${Math.floor(1000 + Math.random() * 9000)}` : baseSlug;
+    const orgCode = generateOrgCode(name);
+
     const org = await db.createOrganization({
       name,
       slug: finalSlug,
-      timezone: timezone || 'Asia/Kolkata'
+      orgCode,
+      adminEmail: (adminEmail || req.user!.email).toLowerCase().trim(),
+      timezone: timezone || 'Asia/Kolkata',
+      maxDevices: pendingAuth?.maxDevices ?? 25,
+      requireMfa: true
     });
 
     await db.createMembership({
@@ -80,13 +99,17 @@ orgRouter.post(
       role: 'ORG_OWNER'
     });
 
+    if (pendingAuth) {
+      await db.markOrgAuthorizationUsed(pendingAuth.id, org.id, org.orgCode);
+    }
+
     await db.createAuditLog({
       organizationId: org.id,
       actorId: req.user!.id,
       action: 'ORGANIZATION_CREATED',
       resourceType: 'organizations',
       resourceId: org.id,
-      details: { name: org.name }
+      details: { name: org.name, orgCode: org.orgCode }
     });
 
     res.status(201).json(org);

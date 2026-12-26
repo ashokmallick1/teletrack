@@ -13,6 +13,7 @@ services:
       - ./database/migrations/002_missing_modules.sql:/docker-entrypoint-initdb.d/002_missing_modules.sql:ro
       - ./database/migrations/003_rls_hardening.sql:/docker-entrypoint-initdb.d/003_rls_hardening.sql:ro
       - ./database/migrations/004_postgres_adapter_alignment.sql:/docker-entrypoint-initdb.d/004_postgres_adapter_alignment.sql:ro
+      - ./database/migrations/005_secure_auth_supabase_twilio.sql:/docker-entrypoint-initdb.d/005_secure_auth_supabase_twilio.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teletrack_user} -d ${POSTGRES_DB:-teletrack_db}"]
       interval: 10s
@@ -34,7 +35,20 @@ services:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: 4000
       JWT_SECRET: ${JWT_SECRET:?Set a strong random JWT_SECRET in .env}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-teletrack_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-teletrack_db}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-teletrack_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-teletrack_db}}
+      PG_SSL: ${PG_SSL:-false}
+      PG_SSL_REJECT_UNAUTHORIZED: ${PG_SSL_REJECT_UNAUTHORIZED:-true}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      SUPABASE_RECORDINGS_BUCKET: ${SUPABASE_RECORDINGS_BUCKET:-call-recordings}
+      SUPABASE_VISIT_PHOTOS_BUCKET: ${SUPABASE_VISIT_PHOTOS_BUCKET:-visit-photos}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_VERIFY_SERVICE_SID: ${TWILIO_VERIFY_SERVICE_SID:-}
+      TWILIO_FROM_NUMBER: ${TWILIO_FROM_NUMBER:-}
+      REQUIRE_TWILIO_MFA: ${REQUIRE_TWILIO_MFA:-false}
+      PREAPPROVED_ORG_ADMIN_EMAILS: ${PREAPPROVED_ORG_ADMIN_EMAILS:-}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3100}
       PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-http://localhost:3100}
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:4000}

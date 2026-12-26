@@ -6,6 +6,7 @@ import { getDatabase } from '../db';
 import { requireUserAuth, requireOrgMember, requireRole, requireDesktopAuth, isElevatedRole } from '../middleware/auth';
 import { validateBody } from '../middleware/validation';
 import { asyncHandler } from '../utils/security';
+import { verifyUserPassword } from './auth.routes';
 import { DesktopEnrollmentResponse } from '@teletrack/shared-types';
 
 export const desktopRouter = Router();
@@ -50,12 +51,12 @@ desktopRouter.post(
     const db = getDatabase();
 
     const profile = await db.findProfileByIdentifier(data.email.trim());
-    if (!profile || !profile.passwordHash) {
+    if (!profile) {
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid employee User ID/Email or password' });
       return;
     }
 
-    const validPassword = await bcrypt.compare(data.password, profile.passwordHash);
+    const validPassword = await verifyUserPassword(profile, data.password);
     if (!validPassword) {
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid employee User ID/Email or password' });
       return;
@@ -65,9 +66,9 @@ desktopRouter.post(
     let activeMembership = memberships.find(m => m.isActive);
 
     if (data.orgCode && data.orgCode.trim()) {
-      const targetOrg = await db.getOrganizationBySlug(data.orgCode.trim());
+      const targetOrg = await db.getOrganizationByCodeOrSlug(data.orgCode.trim());
       if (!targetOrg) {
-        res.status(404).json({ error: 'Not Found', message: `Organization with code "${data.orgCode}" not found` });
+        res.status(404).json({ error: 'Not Found', message: `Organization with ID/code "${data.orgCode}" not found` });
         return;
       }
       const mem = memberships.find(m => m.organizationId === targetOrg.id && m.isActive);

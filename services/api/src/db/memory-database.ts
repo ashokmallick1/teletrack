@@ -52,9 +52,11 @@ import {
   ClientVisit,
   ClientVisitOutcome,
   LiveAgentLocation,
-  FieldTrackingSummary
+  FieldTrackingSummary,
+  OrgAuthorization
 } from '@teletrack/shared-types';
-import { IDatabase } from './types';
+import { IDatabase, OtpChallengeRecord } from './types';
+import { generateOrgCode } from '../utils/security';
 
 export class MemoryDatabase implements IDatabase {
   public profiles: Map<string, UserProfile & { passwordHash?: string }> = new Map();
@@ -82,6 +84,8 @@ export class MemoryDatabase implements IDatabase {
   public attendances: Map<string, AttendanceRecord> = new Map();
   public locationPings: LocationPing[] = [];
   public clientVisits: Map<string, ClientVisit> = new Map();
+  public orgAuthorizations: Map<string, OrgAuthorization> = new Map();
+  public otpChallenges: Map<string, OtpChallengeRecord> = new Map();
 
   private persistPath: string = path.resolve(
     process.env.DATABASE_JSON_PATH ||
@@ -132,7 +136,9 @@ export class MemoryDatabase implements IDatabase {
         webhooks: Array.from(this.webhooks.entries()),
         attendances: Array.from(this.attendances.entries()),
         locationPings: this.locationPings,
-        clientVisits: Array.from(this.clientVisits.entries())
+        clientVisits: Array.from(this.clientVisits.entries()),
+        orgAuthorizations: Array.from(this.orgAuthorizations.entries()),
+        otpChallenges: Array.from(this.otpChallenges.entries())
       };
       fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
       const tmpPath = `${this.persistPath}.${process.pid}.tmp`;
@@ -173,6 +179,16 @@ export class MemoryDatabase implements IDatabase {
         if (data.attendances) this.attendances = new Map(data.attendances);
         if (data.locationPings) this.locationPings = data.locationPings;
         if (data.clientVisits) this.clientVisits = new Map(data.clientVisits);
+        if (data.orgAuthorizations) this.orgAuthorizations = new Map(data.orgAuthorizations);
+        if (data.otpChallenges) this.otpChallenges = new Map(data.otpChallenges);
+
+        // Ensure all loaded organizations have an orgCode
+        for (const [id, o] of this.organizations.entries()) {
+          if (!o.orgCode) {
+            o.orgCode = `ORG-${o.slug.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 6) || 'CORP'}-${id.replace(/-/g, '').slice(0, 4).toUpperCase()}`;
+            this.organizations.set(id, o);
+          }
+        }
 
         // Ensure all loaded profiles have a clean username
         for (const [id, p] of this.profiles.entries()) {
@@ -287,22 +303,28 @@ export class MemoryDatabase implements IDatabase {
     // 3. Organizations
     const acmeOrg: Organization = {
       id: '33333333-3333-3333-3333-333333333301',
+      orgCode: 'ORG-ACME-3301',
       name: 'Acme TeleServices Pvt Ltd',
       slug: 'acme-teleservices',
+      adminEmail: 'owner@acme.com',
       timezone: 'Asia/Kolkata',
       retentionDays: 90,
       maskPhoneNumbers: false,
+      requireMfa: true,
       maxDevices: 25,
       createdAt: new Date(Date.now() - 30 * 86400000).toISOString(),
       updatedAt: new Date().toISOString()
     };
     const globalOrg: Organization = {
       id: '33333333-3333-3333-3333-333333333302',
+      orgCode: 'ORG-GLOB-3302',
       name: 'Global Connect Logistics',
       slug: 'global-connect',
+      adminEmail: 'owner@globalconnect.com',
       timezone: 'America/New_York',
       retentionDays: 60,
       maskPhoneNumbers: true,
+      requireMfa: true,
       maxDevices: 10,
       createdAt: new Date(Date.now() - 10 * 86400000).toISOString(),
       updatedAt: new Date().toISOString()
@@ -780,6 +802,16 @@ export class MemoryDatabase implements IDatabase {
     return { ...clean };
   }
 
+  async findProfileBySupabaseUserId(supabaseUserId: string): Promise<UserProfile | null> {
+    for (const p of this.profiles.values()) {
+      if (p.supabaseUserId && p.supabaseUserId === supabaseUserId) {
+        const { passwordHash, ...clean } = p;
+        return { ...clean };
+      }
+    }
+    return null;
+  }
+
   async createProfile(data: Partial<UserProfile> & { email: string; fullName: string; passwordHash: string; username?: string }): Promise<UserProfile> {
     const id = data.id || crypto.randomUUID();
     const now = new Date().toISOString();
@@ -791,7 +823,10 @@ export class MemoryDatabase implements IDatabase {
       fullName: data.fullName,
       avatarUrl: data.avatarUrl,
       phone: data.phone,
-      isSuperAdmin: false,
+      phoneVerified: Boolean(data.phoneVerified),
+      mfaEnabled: data.mfaEnabled !== false,
+      supabaseUserId: data.supabaseUserId,
+      isSuperAdmin: Boolean(data.isSuperAdmin),
       passwordHash: data.passwordHash,
       createdAt: now,
       updatedAt: now
@@ -802,6 +837,24 @@ export class MemoryDatabase implements IDatabase {
     return clean;
   }
 
+  async updateProfile(
+    userId: string,
+    data: { phone?: string; phoneVerified?: boolean; mfaEnabled?: boolean; supabaseUserId?: string; fullName?: string }
+  ): Promise<UserProfile | null> {
+    const p = this.profiles.get(userId);
+    if (!p) return null;
+    if (data.phone !== undefined) p.phone = data.phone;
+    if (data.phoneVerified !== undefined) p.phoneVerified = data.phoneVerified;
+    if (data.mfaEnabled !== undefined) p.mfaEnabled = data.mfaEnabled;
+    if (data.supabaseUserId !== undefined) p.supabaseUserId = data.supabaseUserId;
+    if (data.fullName !== undefined) p.fullName = data.fullName;
+    p.updatedAt = new Date().toISOString();
+    this.profiles.set(userId, p);
+    this.saveToDisk();
+    const { passwordHash, ...clean } = p;
+    return { ...clean };
+  }
+
   async updateProfilePassword(userId: string, passwordHash: string): Promise<boolean> {
     const p = this.profiles.get(userId);
     if (!p) return false;
@@ -810,6 +863,152 @@ export class MemoryDatabase implements IDatabase {
     this.profiles.set(userId, p);
     this.saveToDisk();
     return true;
+  }
+
+  // Org Admin Pre-Approval Allowlist & OTP Challenges
+  async listOrgAuthorizations(): Promise<OrgAuthorization[]> {
+    const now = Date.now();
+    const list: OrgAuthorization[] = [];
+    for (const a of this.orgAuthorizations.values()) {
+      if (a.status === 'PENDING' && new Date(a.expiresAt).getTime() <= now) {
+        a.status = 'EXPIRED';
+        this.orgAuthorizations.set(a.id, a);
+      }
+      list.push({ ...a });
+    }
+    return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }
+
+  async findPendingOrgAuthorization(email: string): Promise<OrgAuthorization | null> {
+    const target = email.trim().toLowerCase();
+    const now = Date.now();
+    for (const a of this.orgAuthorizations.values()) {
+      if (a.adminEmail.toLowerCase() === target && a.status === 'PENDING') {
+        if (new Date(a.expiresAt).getTime() <= now) {
+          a.status = 'EXPIRED';
+          this.orgAuthorizations.set(a.id, a);
+          this.saveToDisk();
+          continue;
+        }
+        return { ...a };
+      }
+    }
+    return null;
+  }
+
+  async createOrgAuthorization(data: {
+    adminEmail: string;
+    organizationName?: string;
+    phone?: string;
+    maxDevices?: number;
+    authorizedBy: string;
+    expiresAt: Date;
+  }): Promise<OrgAuthorization> {
+    const cleanEmail = data.adminEmail.trim().toLowerCase();
+    // Revoke any previous pending authorization for the same email
+    for (const existing of this.orgAuthorizations.values()) {
+      if (existing.adminEmail.toLowerCase() === cleanEmail && existing.status === 'PENDING') {
+        existing.status = 'REVOKED';
+        this.orgAuthorizations.set(existing.id, existing);
+      }
+    }
+    const id = crypto.randomUUID();
+    const record: OrgAuthorization = {
+      id,
+      adminEmail: cleanEmail,
+      organizationName: data.organizationName,
+      phone: data.phone,
+      maxDevices: data.maxDevices ?? 25,
+      status: 'PENDING',
+      authorizedBy: data.authorizedBy,
+      expiresAt: data.expiresAt.toISOString(),
+      createdAt: new Date().toISOString()
+    };
+    this.orgAuthorizations.set(id, record);
+    this.saveToDisk();
+    return { ...record };
+  }
+
+  async markOrgAuthorizationUsed(authId: string, organizationId: string, orgCode: string): Promise<void> {
+    const a = this.orgAuthorizations.get(authId);
+    if (!a) return;
+    a.status = 'USED';
+    a.organizationId = organizationId;
+    a.orgCode = orgCode;
+    a.usedAt = new Date().toISOString();
+    this.orgAuthorizations.set(authId, a);
+    this.saveToDisk();
+  }
+
+  async revokeOrgAuthorization(authId: string): Promise<boolean> {
+    const a = this.orgAuthorizations.get(authId);
+    if (!a || a.status !== 'PENDING') return false;
+    a.status = 'REVOKED';
+    this.orgAuthorizations.set(authId, a);
+    this.saveToDisk();
+    return true;
+  }
+
+  async createOtpChallenge(data: {
+    purpose: 'ORG_SIGNUP' | 'LOGIN_2FA' | 'PHONE_VERIFY';
+    userId?: string;
+    email: string;
+    phone: string;
+    organizationId?: string;
+    provider: string;
+    codeHash?: string;
+    expiresAt: Date;
+  }): Promise<OtpChallengeRecord> {
+    const id = crypto.randomUUID();
+    const rec: OtpChallengeRecord = {
+      id,
+      purpose: data.purpose,
+      userId: data.userId,
+      email: data.email.trim().toLowerCase(),
+      phone: data.phone,
+      organizationId: data.organizationId,
+      provider: data.provider,
+      codeHash: data.codeHash,
+      attempts: 0,
+      maxAttempts: 5,
+      expiresAt: data.expiresAt.toISOString(),
+      createdAt: new Date().toISOString()
+    };
+    this.otpChallenges.set(id, rec);
+    this.saveToDisk();
+    return { ...rec };
+  }
+
+  async getOtpChallengeById(challengeId: string): Promise<OtpChallengeRecord | null> {
+    const rec = this.otpChallenges.get(challengeId);
+    return rec ? { ...rec } : null;
+  }
+
+  async incrementOtpChallengeAttempts(challengeId: string): Promise<number> {
+    const rec = this.otpChallenges.get(challengeId);
+    if (!rec) return 0;
+    rec.attempts += 1;
+    this.otpChallenges.set(challengeId, rec);
+    this.saveToDisk();
+    return rec.attempts;
+  }
+
+  async markOtpChallengeConsumed(challengeId: string): Promise<void> {
+    const rec = this.otpChallenges.get(challengeId);
+    if (!rec) return;
+    rec.consumedAt = new Date().toISOString();
+    this.otpChallenges.set(challengeId, rec);
+    this.saveToDisk();
+  }
+
+  async updateOtpChallengeCodeHash(challengeId: string, codeHash: string | undefined, expiresAt: Date): Promise<void> {
+    const rec = this.otpChallenges.get(challengeId);
+    if (!rec) return;
+    rec.codeHash = codeHash;
+    rec.expiresAt = expiresAt.toISOString();
+    rec.attempts = 0;
+    this.otpChallenges.set(challengeId, rec);
+    this.saveToDisk();
   }
 
   // Organizations & Memberships
@@ -838,26 +1037,60 @@ export class MemoryDatabase implements IDatabase {
   async getOrganizationBySlug(slug: string): Promise<Organization | null> {
     const q = slug.toLowerCase().trim();
     if (!q) return null;
-    // Exact slug or ID match only (no prefix matching to prevent tenant discovery/hijack)
+    // Exact slug, orgCode, or ID match only (no prefix matching to prevent tenant discovery/hijack)
     for (const o of this.organizations.values()) {
-      if (o.slug.toLowerCase() === q || o.id.toLowerCase() === q) {
+      if (
+        o.slug.toLowerCase() === q ||
+        (o.orgCode && o.orgCode.toLowerCase() === q) ||
+        o.id.toLowerCase() === q
+      ) {
         return { ...o };
       }
     }
     return null;
   }
 
-  async createOrganization(data: { name: string; slug: string; timezone?: string }): Promise<Organization> {
+  async getOrganizationByCode(orgCode: string): Promise<Organization | null> {
+    const q = orgCode.trim().toUpperCase();
+    if (!q) return null;
+    for (const o of this.organizations.values()) {
+      if (o.orgCode && o.orgCode.toUpperCase() === q) {
+        return { ...o };
+      }
+    }
+    return null;
+  }
+
+  async getOrganizationByCodeOrSlug(codeOrSlug: string): Promise<Organization | null> {
+    return (await this.getOrganizationByCode(codeOrSlug)) || (await this.getOrganizationBySlug(codeOrSlug));
+  }
+
+  async createOrganization(data: {
+    name: string;
+    slug: string;
+    orgCode?: string;
+    adminEmail?: string;
+    timezone?: string;
+    maxDevices?: number;
+    requireMfa?: boolean;
+  }): Promise<Organization> {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    let orgCode = (data.orgCode || generateOrgCode(data.slug || data.name)).toUpperCase();
+    while (await this.getOrganizationByCode(orgCode)) {
+      orgCode = generateOrgCode(data.slug || data.name);
+    }
     const org: Organization = {
       id,
+      orgCode,
       name: data.name,
       slug: data.slug.toLowerCase().trim(),
+      adminEmail: data.adminEmail?.trim().toLowerCase(),
       timezone: data.timezone || 'Asia/Kolkata',
       retentionDays: 90,
       maskPhoneNumbers: false,
-      maxDevices: 25,
+      requireMfa: data.requireMfa !== false,
+      maxDevices: data.maxDevices ?? 25,
       createdAt: now,
       updatedAt: now
     };
@@ -876,6 +1109,7 @@ export class MemoryDatabase implements IDatabase {
       ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
       ...(data.retentionDays !== undefined ? { retentionDays: data.retentionDays } : {}),
       ...(data.maskPhoneNumbers !== undefined ? { maskPhoneNumbers: data.maskPhoneNumbers } : {}),
+      ...(data.requireMfa !== undefined ? { requireMfa: data.requireMfa } : {}),
       ...(data.maxDevices !== undefined ? { maxDevices: data.maxDevices } : {}),
       updatedAt: new Date().toISOString()
     };
@@ -1384,6 +1618,7 @@ export class MemoryDatabase implements IDatabase {
 
   async updateCallEventRecording(orgId: string, callId: string, data: {
     recordingUrl: string;
+    recordingStoragePath?: string;
     durationSeconds?: number;
     fileSize?: number;
     aiAnalysis?: CallAiAnalysis;
@@ -1393,6 +1628,7 @@ export class MemoryDatabase implements IDatabase {
 
     evt.hasRecording = true;
     evt.recordingUrl = data.recordingUrl;
+    if (data.recordingStoragePath !== undefined) evt.recordingStoragePath = data.recordingStoragePath;
     if (data.durationSeconds !== undefined) evt.recordingDurationSeconds = data.durationSeconds;
     if (data.fileSize !== undefined) evt.recordingFileSize = data.fileSize;
     if (data.aiAnalysis !== undefined) evt.aiAnalysis = data.aiAnalysis;
@@ -3148,6 +3384,7 @@ export class MemoryDatabase implements IDatabase {
     outcome: ClientVisitOutcome;
     notes?: string;
     photoUrl?: string;
+    photoStoragePath?: string;
     durationMinutes?: number;
   }): Promise<ClientVisit> {
     const mem = this.memberships.get(data.employeeId);
@@ -3170,6 +3407,7 @@ export class MemoryDatabase implements IDatabase {
       outcome: data.outcome,
       notes: data.notes,
       photoUrl: data.photoUrl,
+      photoStoragePath: data.photoStoragePath,
       durationMinutes: data.durationMinutes || 30,
       createdAt: new Date().toISOString()
     };

@@ -1,6 +1,21 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { UserProfile, OrganizationMembership, Organization } from '@teletrack/shared-types';
+import {
+  UserProfile,
+  OrganizationMembership,
+  Organization,
+  AuthLoginResponse
+} from '@teletrack/shared-types';
 import { TeleTrackApiClient } from '@teletrack/api-client';
+
+export interface RegisterOrgPayload {
+  email: string;
+  password: string;
+  fullName: string;
+  organizationName?: string;
+  phone?: string;
+  challengeId?: string;
+  otpCode?: string;
+}
 
 interface AuthContextType {
   user: UserProfile | null;
@@ -11,8 +26,10 @@ interface AuthContextType {
   token: string | null;
   client: TeleTrackApiClient;
   isLoading: boolean;
-  login: (email: string, password: string) => Promise<void>;
-  register: (email: string, password: string, fullName: string, orgName?: string) => Promise<void>;
+  login: (email: string, password: string, orgCode?: string) => Promise<AuthLoginResponse>;
+  verifyLoginOtp: (challengeToken: string, code: string) => Promise<AuthLoginResponse>;
+  resendLoginOtp: (challengeToken: string) => Promise<{ challengeToken: string; maskedPhone: string; expiresInSeconds: number }>;
+  register: (payload: RegisterOrgPayload) => Promise<{ orgCode: string; organization?: Organization }>;
   logout: () => void;
   switchOrganization: (orgId: string) => Promise<void>;
   createNewOrganization: (name: string, slug?: string) => Promise<Organization>;
@@ -94,6 +111,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
+  const completeSession = useCallback(
+    async (data: {
+      token?: string;
+      user?: UserProfile;
+      memberships?: OrganizationMembership[];
+      organization?: Organization;
+      activeOrganizationId?: string;
+    }) => {
+      if (!data.token || !data.user) return;
+      localStorage.setItem('teletrack_token', data.token);
+      localStorage.setItem('teletrack_user', JSON.stringify(data.user));
+      tokenRef.current = data.token;
+      setToken(data.token);
+      setUser(data.user);
+      const nextMemberships: OrganizationMembership[] = data.memberships || [];
+      setMemberships(nextMemberships);
+
+      if (data.organization) {
+        setOrganizations([data.organization]);
+        applyActiveOrg(data.organization, data.user, nextMemberships);
+        return;
+      }
+
+      const orgs = (await client.getOrganizations()) || [];
+      setOrganizations(orgs);
+      if (orgs.length > 0) {
+        const preferred =
+          (data.activeOrganizationId ? orgs.find(o => o.id === data.activeOrganizationId) : undefined) || orgs[0];
+        applyActiveOrg(preferred, data.user, nextMemberships);
+      } else if (nextMemberships.length > 0 && nextMemberships[0].organization) {
+        applyActiveOrg(nextMemberships[0].organization, data.user, nextMemberships);
+      }
+    },
+    [client, applyActiveOrg]
+  );
+
   const loadUserData = useCallback(async () => {
     const currentToken = tokenRef.current || localStorage.getItem('teletrack_token');
     if (!currentToken) {
@@ -130,62 +183,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [token, loadUserData]);
 
   const login = useCallback(
-    async (email: string, password: string) => {
+    async (email: string, password: string, orgCode?: string): Promise<AuthLoginResponse> => {
       const res = await fetch('/api/v1/auth/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password })
+        body: JSON.stringify({
+          email,
+          password,
+          ...(orgCode && orgCode.trim() ? { orgCode: orgCode.trim() } : {})
+        })
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.message || `Login failed (${res.status})`);
       }
-      const data = await res.json();
-      localStorage.setItem('teletrack_token', data.token);
-      localStorage.setItem('teletrack_user', JSON.stringify(data.user));
-      tokenRef.current = data.token;
-      setToken(data.token);
-      setUser(data.user);
-      const nextMemberships: OrganizationMembership[] = data.memberships || [];
-      setMemberships(nextMemberships);
-
-      const orgs = (await client.getOrganizations()) || [];
-      setOrganizations(orgs);
-      if (orgs.length > 0) {
-        applyActiveOrg(orgs[0], data.user, nextMemberships);
-      } else if (nextMemberships.length > 0 && nextMemberships[0].organization) {
-        applyActiveOrg(nextMemberships[0].organization, data.user, nextMemberships);
+      const data: AuthLoginResponse = await res.json();
+      if (!data.mfaRequired) {
+        await completeSession(data);
       }
+      return data;
     },
-    [client, applyActiveOrg]
+    [completeSession]
+  );
+
+  const verifyLoginOtp = useCallback(
+    async (challengeToken: string, code: string): Promise<AuthLoginResponse> => {
+      const data = await client.verifyLoginOtp(challengeToken, code);
+      await completeSession(data);
+      return data;
+    },
+    [client, completeSession]
+  );
+
+  const resendLoginOtp = useCallback(
+    async (challengeToken: string) => {
+      return client.resendLoginOtp(challengeToken);
+    },
+    [client]
   );
 
   const register = useCallback(
-    async (email: string, password: string, fullName: string, orgName?: string) => {
+    async (payload: RegisterOrgPayload): Promise<{ orgCode: string; organization?: Organization }> => {
       const res = await fetch('/api/v1/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, password, fullName, organizationName: orgName })
+        body: JSON.stringify(payload)
       });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.message || `Registration failed (${res.status})`);
       }
       const data = await res.json();
-      localStorage.setItem('teletrack_token', data.token);
-      localStorage.setItem('teletrack_user', JSON.stringify(data.user));
-      tokenRef.current = data.token;
-      setToken(data.token);
-      setUser(data.user);
-      const nextMemberships: OrganizationMembership[] =
-        data.memberships || (data.membership ? [data.membership] : []);
-      setMemberships(nextMemberships);
-      if (data.organization) {
-        setOrganizations([data.organization]);
-        applyActiveOrg(data.organization, data.user, nextMemberships);
-      }
+      await completeSession({
+        token: data.token,
+        user: data.user,
+        memberships: data.memberships || (data.membership ? [data.membership] : []),
+        organization: data.organization,
+        activeOrganizationId: data.organization?.id
+      });
+      return {
+        orgCode: data.orgCode || data.organization?.orgCode || '',
+        organization: data.organization
+      };
     },
-    [applyActiveOrg]
+    [completeSession]
   );
 
   const switchOrganization = useCallback(
@@ -221,6 +282,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       client,
       isLoading,
       login,
+      verifyLoginOtp,
+      resendLoginOtp,
       register,
       logout,
       switchOrganization,
@@ -237,6 +300,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       client,
       isLoading,
       login,
+      verifyLoginOtp,
+      resendLoginOtp,
       register,
       logout,
       switchOrganization,

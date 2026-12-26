@@ -2,8 +2,9 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { getDatabase } from '../db';
-import { UserRole } from '@teletrack/shared-types';
+import { UserRole, normalizeUserRole } from '@teletrack/shared-types';
 import { getJwtSecret } from '../utils/security';
+import { isSupabaseAuthEnabled, verifySupabaseAccessToken } from '../services/supabase.service';
 
 export const JWT_SECRET = getJwtSecret();
 
@@ -53,9 +54,20 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
   }
 
   const token = authHeader.slice(7).trim();
+  const db = getDatabase();
+
   try {
     const payload = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] }) as jwt.JwtPayload;
-    const db = getDatabase();
+
+    // Never allow an unverified MFA challenge token to access authenticated routes
+    if (payload.purpose && payload.purpose !== 'access') {
+      res.status(401).json({
+        error: 'Unauthorized',
+        message: 'Two-factor verification must be completed before accessing this resource'
+      });
+      return;
+    }
+
     const userId = String(payload.sub || payload.id || '');
     if (!userId) {
       res.status(401).json({ error: 'Unauthorized', message: 'Invalid token subject' });
@@ -74,9 +86,50 @@ export async function requireUserAuth(req: Request, res: Response, next: NextFun
       isSuperAdmin: profile.isSuperAdmin
     };
     next();
+    return;
   } catch {
-    res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired token' });
+    // Fall through to optional Supabase Auth JWT verification when enabled
   }
+
+  if (isSupabaseAuthEnabled()) {
+    try {
+      const supaUser = await verifySupabaseAccessToken(token);
+      if (supaUser) {
+        let profile = await db.findProfileBySupabaseUserId(supaUser.id);
+        if (!profile) {
+          profile = await db.findProfileByEmail(supaUser.email);
+          if (profile && !profile.supabaseUserId) {
+            await db.updateProfile(profile.id, { supabaseUserId: supaUser.id });
+          }
+        }
+        if (profile) {
+          req.user = {
+            id: profile.id,
+            email: profile.email,
+            fullName: profile.fullName,
+            isSuperAdmin: profile.isSuperAdmin
+          };
+          next();
+          return;
+        }
+      }
+    } catch {
+      // fall through to 401
+    }
+  }
+
+  res.status(401).json({ error: 'Unauthorized', message: 'Invalid or expired token' });
+}
+
+export function requireSuperAdmin(req: Request, res: Response, next: NextFunction): void {
+  if (!req.user || !req.user.isSuperAdmin) {
+    res.status(403).json({
+      error: 'Forbidden',
+      message: 'Platform super administrator access required'
+    });
+    return;
+  }
+  next();
 }
 
 export async function requireOrgMember(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -138,13 +191,14 @@ export async function requireOrgMember(req: Request, res: Response, next: NextFu
 }
 
 export function requireRole(allowedRoles: UserRole[]) {
+  const normalizedAllowed = new Set(allowedRoles.map(normalizeUserRole));
   return (req: Request, res: Response, next: NextFunction): void => {
     if (req.user?.isSuperAdmin) {
       next();
       return;
     }
 
-    if (!req.membership || !allowedRoles.includes(req.membership.role)) {
+    if (!req.membership || !normalizedAllowed.has(normalizeUserRole(req.membership.role))) {
       res.status(403).json({
         error: 'Forbidden',
         message: `Requires one of roles: [${allowedRoles.join(', ')}]`
@@ -155,6 +209,11 @@ export function requireRole(allowedRoles: UserRole[]) {
   };
 }
 
+export function isOwnerRole(req: Request): boolean {
+  if (req.user?.isSuperAdmin) return true;
+  return req.membership?.role === 'ORG_OWNER';
+}
+
 export function isElevatedRole(req: Request): boolean {
   if (req.user?.isSuperAdmin) return true;
   return req.membership?.role === 'ORG_OWNER' || req.membership?.role === 'ORG_ADMIN' || req.membership?.role === 'MANAGER';
@@ -163,6 +222,10 @@ export function isElevatedRole(req: Request): boolean {
 export function isAdminRole(req: Request): boolean {
   if (req.user?.isSuperAdmin) return true;
   return req.membership?.role === 'ORG_OWNER' || req.membership?.role === 'ORG_ADMIN';
+}
+
+export function isExecutiveRole(req: Request): boolean {
+  return !isElevatedRole(req);
 }
 
 export async function requireDeviceAuth(req: Request, res: Response, next: NextFunction): Promise<void> {

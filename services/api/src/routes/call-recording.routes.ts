@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import multer from 'multer';
 import { getDatabase } from '../db';
@@ -16,6 +17,13 @@ import {
   verifySignedAudioToken
 } from '../utils/security';
 import { aiAnalyzer } from '../services/ai-analyzer.service';
+import {
+  createSupabaseSignedUrl,
+  downloadFromSupabaseStorage,
+  getSupabaseConfig,
+  isSupabaseStorageEnabled,
+  uploadToSupabaseStorage
+} from '../services/supabase.service';
 import { CallEvent } from '@teletrack/shared-types';
 
 export const callRecordingRouter = Router();
@@ -81,6 +89,7 @@ const upload = multer({
 /**
  * POST /api/v1/call-recordings/upload
  * Authenticated device or org user uploads an audio recording tied to a call.
+ * Stores in Supabase private Storage bucket when configured, else local disk.
  */
 callRecordingRouter.post(
   '/upload',
@@ -118,7 +127,7 @@ callRecordingRouter.post(
       return;
     }
 
-    // Rename file deterministically inside UPLOADS_DIR for lookup
+    // Rename file deterministically inside UPLOADS_DIR for lookup & analysis
     const ext = path.extname(req.file.filename).toLowerCase() || '.wav';
     const canonicalName = `call_${targetCall.id}${ext}`;
     const canonicalPath = path.join(UPLOADS_DIR, canonicalName);
@@ -132,10 +141,35 @@ callRecordingRouter.post(
 
     const aiAnalysis = await aiAnalyzer.analyzeCall(targetCall, canonicalPath);
     const recordingUrl = `/api/v1/call-recordings/${targetCall.id}/audio`;
-    const signedAudioToken = createSignedAudioToken(targetCall.id, orgId, 300);
+    let recordingStoragePath: string | undefined;
+    let signedAudioUrl: string;
+    let storageBackend: 'supabase' | 'local' = 'local';
+
+    if (isSupabaseStorageEnabled()) {
+      const { recordingsBucket } = getSupabaseConfig();
+      const objectPath = `${orgId}/${targetCall.id}${ext}`;
+      const buffer = fs.readFileSync(canonicalPath);
+      const contentType = MIME_BY_EXT[ext] || req.file.mimetype || 'audio/wav';
+      const uploadRes = await uploadToSupabaseStorage(recordingsBucket, objectPath, buffer, contentType);
+      if (uploadRes.ok && uploadRes.path) {
+        recordingStoragePath = uploadRes.path;
+        storageBackend = 'supabase';
+        safeCleanupFile(canonicalPath);
+        const supaSigned = await createSupabaseSignedUrl(recordingsBucket, uploadRes.path, 300);
+        signedAudioUrl =
+          supaSigned || `${recordingUrl}?token=${encodeURIComponent(createSignedAudioToken(targetCall.id, orgId, 300))}`;
+      } else {
+        const signedAudioToken = createSignedAudioToken(targetCall.id, orgId, 300);
+        signedAudioUrl = `${recordingUrl}?token=${encodeURIComponent(signedAudioToken)}`;
+      }
+    } else {
+      const signedAudioToken = createSignedAudioToken(targetCall.id, orgId, 300);
+      signedAudioUrl = `${recordingUrl}?token=${encodeURIComponent(signedAudioToken)}`;
+    }
 
     const updatedCall = await db.updateCallEventRecording(orgId, targetCall.id, {
       recordingUrl,
+      recordingStoragePath,
       durationSeconds: recordingDuration,
       fileSize: req.file.size,
       aiAnalysis
@@ -144,8 +178,10 @@ callRecordingRouter.post(
     res.status(201).json({
       success: true,
       callId: targetCall.id,
+      storage: storageBackend,
       recordingUrl,
-      signedAudioUrl: `${recordingUrl}?token=${encodeURIComponent(signedAudioToken)}`,
+      recordingStoragePath,
+      signedAudioUrl,
       aiAnalysis,
       call: updatedCall
     });
@@ -154,7 +190,7 @@ callRecordingRouter.post(
 
 /**
  * GET /api/v1/call-recordings/:callId/audio-url
- * Mint a short-lived signed URL for HTML5 <audio> playback without putting JWT in URLs.
+ * Mint a short-lived signed URL (Supabase Storage or local HMAC token) for HTML5 <audio>.
  */
 callRecordingRouter.get(
   '/:callId/audio-url',
@@ -174,9 +210,18 @@ callRecordingRouter.get(
       return;
     }
 
+    if (call.recordingStoragePath && isSupabaseStorageEnabled()) {
+      const { recordingsBucket } = getSupabaseConfig();
+      const supaSigned = await createSupabaseSignedUrl(recordingsBucket, call.recordingStoragePath, 300);
+      if (supaSigned) {
+        res.json({ success: true, storage: 'supabase', audioUrl: supaSigned, expiresInSeconds: 300 });
+        return;
+      }
+    }
+
     const token = createSignedAudioToken(callId, req.organizationId!, 300);
     const audioUrl = `/api/v1/call-recordings/${callId}/audio?token=${encodeURIComponent(token)}`;
-    res.json({ success: true, audioUrl, expiresInSeconds: 300 });
+    res.json({ success: true, storage: 'local', audioUrl, expiresInSeconds: 300 });
   })
 );
 
@@ -194,8 +239,7 @@ function findRecordingFile(callId: string): string | null {
 
 /**
  * GET /api/v1/call-recordings/:callId/audio
- * Stream real recording with HTTP 206 Partial Content support (authenticated via
- * short-lived signed ?token= OR Bearer JWT + x-organization-id / device API key).
+ * Stream real recording with HTTP 206 Partial Content support (or redirect to Supabase signed URL).
  */
 callRecordingRouter.get(
   '/:callId/audio',
@@ -216,7 +260,6 @@ callRecordingRouter.get(
       }
       orgId = verified.organizationId;
     } else {
-      // Authenticate via device key or user Bearer token
       await new Promise<void>((resolve, reject) => {
         requireDeviceOrUserAuth(req, res, (err?: any) => (err ? reject(err) : resolve()));
       });
@@ -238,6 +281,14 @@ callRecordingRouter.get(
 
     const matchedFile = findRecordingFile(callId);
     if (!matchedFile) {
+      if (call.recordingStoragePath && isSupabaseStorageEnabled()) {
+        const { recordingsBucket } = getSupabaseConfig();
+        const supaSigned = await createSupabaseSignedUrl(recordingsBucket, call.recordingStoragePath, 300);
+        if (supaSigned) {
+          res.redirect(302, supaSigned);
+          return;
+        }
+      }
       res.status(404).json({
         error: 'Not Found',
         message: 'No audio recording file has been uploaded for this call.'
@@ -283,6 +334,24 @@ callRecordingRouter.get(
   })
 );
 
+async function resolveAudioFileForAnalysis(call: CallEvent): Promise<{ filePath?: string; cleanup: () => void }> {
+  const localFile = findRecordingFile(call.id);
+  if (localFile) {
+    return { filePath: localFile, cleanup: () => {} };
+  }
+  if (call.recordingStoragePath && isSupabaseStorageEnabled()) {
+    const { recordingsBucket } = getSupabaseConfig();
+    const buf = await downloadFromSupabaseStorage(recordingsBucket, call.recordingStoragePath);
+    if (buf) {
+      const ext = path.extname(call.recordingStoragePath).toLowerCase() || '.wav';
+      const tmpPath = path.join(os.tmpdir(), `teletrack-rec-${call.id}-${Date.now()}${ext}`);
+      fs.writeFileSync(tmpPath, buf);
+      return { filePath: tmpPath, cleanup: () => safeCleanupFile(tmpPath) };
+    }
+  }
+  return { filePath: undefined, cleanup: () => {} };
+}
+
 /**
  * GET /api/v1/call-recordings/:callId/analysis
  */
@@ -305,11 +374,14 @@ callRecordingRouter.get(
       return;
     }
 
-    const matchedFile = findRecordingFile(callId) || undefined;
-    const analysis = await aiAnalyzer.analyzeCall(call, matchedFile);
-    await db.updateCallAiAnalysis(req.organizationId!, call.id, analysis);
-
-    res.json(analysis);
+    const resolved = await resolveAudioFileForAnalysis(call);
+    try {
+      const analysis = await aiAnalyzer.analyzeCall(call, resolved.filePath);
+      await db.updateCallAiAnalysis(req.organizationId!, call.id, analysis);
+      res.json(analysis);
+    } finally {
+      resolved.cleanup();
+    }
   })
 );
 
@@ -330,13 +402,16 @@ callRecordingRouter.post(
       return;
     }
 
-    const matchedFile = findRecordingFile(callId) || undefined;
-    const analysis = await aiAnalyzer.analyzeCall(call, matchedFile);
-    await db.updateCallAiAnalysis(req.organizationId!, call.id, analysis);
-
-    res.json({
-      success: true,
-      aiAnalysis: analysis
-    });
+    const resolved = await resolveAudioFileForAnalysis(call);
+    try {
+      const analysis = await aiAnalyzer.analyzeCall(call, resolved.filePath);
+      await db.updateCallAiAnalysis(req.organizationId!, call.id, analysis);
+      res.json({
+        success: true,
+        aiAnalysis: analysis
+      });
+    } finally {
+      resolved.cleanup();
+    }
   })
 );
