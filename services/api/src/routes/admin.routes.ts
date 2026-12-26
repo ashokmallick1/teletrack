@@ -70,7 +70,16 @@ adminRouter.post(
     if (existingUser) {
       res.status(409).json({
         error: 'Conflict',
-        message: 'A user with this email is already registered on the platform.'
+        message: 'A user with this email is already registered (one admin can own only one organization).'
+      });
+      return;
+    }
+
+    const existingOwnedOrg = await db.findOrganizationByAdminEmail(cleanEmail);
+    if (existingOwnedOrg) {
+      res.status(409).json({
+        error: 'Conflict',
+        message: 'This admin email already owns an organization. One admin can own only one organization.'
       });
       return;
     }
@@ -91,6 +100,14 @@ adminRouter.post(
         res.status(400).json({
           error: 'Bad Request',
           message: 'Phone number must be a valid E.164 mobile number (e.g. +919876543210)'
+        });
+        return;
+      }
+      const existingPhoneUser = await db.findProfileByPhone(parsed);
+      if (existingPhoneUser) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This phone number is already part of another organization.'
         });
         return;
       }

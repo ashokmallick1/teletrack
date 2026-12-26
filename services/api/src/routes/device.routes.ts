@@ -291,12 +291,22 @@ deviceRouter.post(
     if (existingProfile) {
       res.status(409).json({
         error: 'Conflict',
-        message: 'Email is already registered. Please sign in instead.'
+        message: 'Email is already registered. One admin can own only one organization.'
       });
       return;
     }
 
     const normalizedPhone = normalizeE164Phone(data.phone || pendingAuth?.phone) || undefined;
+    if (normalizedPhone) {
+      const phoneOwner = await db.findProfileByPhone(normalizedPhone);
+      if (phoneOwner) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This phone number is already part of another organization.'
+        });
+        return;
+      }
+    }
     let supabaseUserId: string | undefined;
     if (isSupabaseAuthEnabled()) {
       const supaRes = await createSupabaseAuthUser({

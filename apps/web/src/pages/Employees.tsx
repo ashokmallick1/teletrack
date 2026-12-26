@@ -21,10 +21,13 @@ import {
   RefreshCw,
   Clock,
   Laptop,
-  CheckSquare
+  CheckSquare,
+  UserCheck,
+  XCircle
 } from 'lucide-react';
 import {
   OrganizationMembership,
+  OrgJoinRequest,
   Team,
   UserRole,
   getRoleDisplayName
@@ -37,6 +40,11 @@ export const Employees: React.FC = () => {
   const { client, activeOrg, activeMembership, user } = useAuth();
   const [employees, setEmployees] = useState<OrganizationMembership[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
+  const [joinRequests, setJoinRequests] = useState<OrgJoinRequest[]>([]);
+  const [requestRoles, setRequestRoles] = useState<Record<string, UserRole>>({});
+  const [requestTeams, setRequestTeams] = useState<Record<string, string>>({});
+  const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
+  const [joinRequestError, setJoinRequestError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -125,16 +133,49 @@ export const Employees: React.FC = () => {
     if (!activeOrg) return;
     setLoading(true);
     try {
-      const [members, tms] = await Promise.all([
+      const [members, tms, reqs] = await Promise.all([
         client.getEmployees(),
-        client.getTeams()
+        client.getTeams(),
+        canManageEmployees ? client.getOrgJoinRequests().catch(() => []) : Promise.resolve([])
       ]);
       setEmployees(members);
       setTeams(tms);
+      setJoinRequests(reqs || []);
     } catch (err) {
       console.error('Failed to load employees:', err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleApproveJoinRequest = async (reqItem: OrgJoinRequest) => {
+    setProcessingRequestId(reqItem.id);
+    setJoinRequestError(null);
+    try {
+      const chosenRole = requestRoles[reqItem.id] || 'EXECUTIVE';
+      const chosenTeam = requestTeams[reqItem.id] || undefined;
+      await client.approveOrgJoinRequest(reqItem.id, {
+        role: chosenRole,
+        teamId: chosenTeam
+      });
+      await loadData();
+    } catch (err: any) {
+      setJoinRequestError(err.message || 'Failed to approve access request');
+    } finally {
+      setProcessingRequestId(null);
+    }
+  };
+
+  const handleRejectJoinRequest = async (reqItem: OrgJoinRequest) => {
+    setProcessingRequestId(reqItem.id);
+    setJoinRequestError(null);
+    try {
+      await client.rejectOrgJoinRequest(reqItem.id, 'Declined by organization administrator');
+      await loadData();
+    } catch (err: any) {
+      setJoinRequestError(err.message || 'Failed to decline access request');
+    } finally {
+      setProcessingRequestId(null);
     }
   };
 
@@ -489,6 +530,115 @@ ${portalOrigin}
                 )}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pending WhatsApp Org Access Requests (Admin / Owner Authorization Queue) */}
+      {canManageEmployees && joinRequests.some(r => r.status === 'PENDING') && (
+        <div className="bg-white rounded-2xl border border-amber-200 shadow-sm overflow-hidden">
+          <div className="px-6 py-4 bg-amber-50/70 border-b border-amber-200/70 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <UserCheck className="h-5 w-5 text-amber-600" />
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Pending WhatsApp Access Requests ({joinRequests.filter(r => r.status === 'PENDING').length})
+                </h3>
+                <p className="text-xs text-slate-600">
+                  Users who verified their WhatsApp number and entered your Org ID — assign a role to authorize access.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={loadData}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-amber-200 text-xs font-semibold text-amber-800 hover:bg-amber-50 transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Refresh</span>
+            </button>
+          </div>
+
+          {joinRequestError && (
+            <div className="mx-6 mt-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-700">
+              {joinRequestError}
+            </div>
+          )}
+
+          <div className="divide-y divide-slate-100">
+            {joinRequests
+              .filter(r => r.status === 'PENDING')
+              .map(r => (
+                <div
+                  key={r.id}
+                  className="px-6 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <p className="font-bold text-slate-900 text-sm">{r.fullName}</p>
+                      <span className="text-[11px] font-mono font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                        WhatsApp Verified: {r.phone}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-500 flex items-center gap-2">
+                      {r.email && <span>{r.email}</span>}
+                      <span>•</span>
+                      <span>Requested {new Date(r.createdAt).toLocaleString()}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Assign Role"
+                      value={requestRoles[r.id] || 'EXECUTIVE'}
+                      onChange={e =>
+                        setRequestRoles(prev => ({ ...prev, [r.id]: e.target.value as UserRole }))
+                      }
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="EXECUTIVE">Executive</option>
+                      <option value="MANAGER">Manager</option>
+                      {isOwnerOrSuper && <option value="ORG_ADMIN">Admin</option>}
+                    </select>
+
+                    <select
+                      aria-label="Assign Team"
+                      value={requestTeams[r.id] || ''}
+                      onChange={e =>
+                        setRequestTeams(prev => ({ ...prev, [r.id]: e.target.value }))
+                      }
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700 focus:outline-none focus:border-blue-500"
+                    >
+                      <option value="">General Team</option>
+                      {teams.map(t => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+
+                    <button
+                      type="button"
+                      disabled={processingRequestId === r.id}
+                      onClick={() => handleApproveJoinRequest(r)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm disabled:opacity-50 transition"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>{processingRequestId === r.id ? 'Authorizing...' : 'Approve & Grant Access'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={processingRequestId === r.id}
+                      onClick={() => handleRejectJoinRequest(r)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 disabled:opacity-50 transition"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>Decline</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
           </div>
         </div>
       )}

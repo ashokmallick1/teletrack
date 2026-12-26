@@ -3,6 +3,11 @@
 ## 1. Pre-Approved Organization Onboarding & Org IDs
 - **Org Admin Email Allowlist**: Public organization signup is disabled. Before an organization can be created, a Platform `SUPER_ADMIN` must pre-approve the company's admin email in `org_authorizations` (`POST /api/v1/admin/org-authorizations` or via `PREAPPROVED_ORG_ADMIN_EMAILS` for bootstrap).
 - **Unique Human-Readable Org ID**: When the pre-approved email completes signup (`POST /api/v1/auth/register`), the API generates a unique `org_code` (e.g. `ORG-ACME-4F92`), binds `admin_email`, assigns the creator `ORG_OWNER`, and marks the authorization single-use (`USED`). Unapproved calls to `/api/v1/auth/register`, `/api/v1/organizations`, or `/api/v1/devices/enroll-register` are rejected with `403`.
+- **Single-Org Ownership & Unique Phone Enforcement** (`007_single_org_and_join_requests.sql`):
+  - One organization admin (`ORG_OWNER` / `admin_email`) can own **at most one** organization (enforced by partial unique DB indexes and route checks).
+  - One mobile phone number / user can belong to **at most one** organization (enforced by unique normalized phone index + single active membership constraint).
+- **WhatsApp Auth → Org ID → Admin Role Authorization**:
+  - After verifying WhatsApp OTP, users enter their **Org ID**. Approved members of that organization sign in immediately; new users enter a `PENDING` queue (`org_join_requests`) backed by an isolated `org_onboarding` token (rejected by `requireUserAuth`) until an `ORG_OWNER` or `ORG_ADMIN` authorizes them and assigns a role (`EXECUTIVE`, `MANAGER`, or Owner-only `ORG_ADMIN`).
 - **Supabase Auth Integration**: When `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` are configured, user creation, sign-in password verification, password resets, and Bearer JWT validation integrate with Supabase Auth (GoTrue), linking `profiles.supabase_user_id` to `auth.users(id)` for Postgres RLS compatibility.
 
 ## 2. Multi-Channel Authentication (Email OTP & Twilio WhatsApp / SMS)

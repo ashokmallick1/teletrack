@@ -15,6 +15,7 @@ services:
       - ./database/migrations/004_postgres_adapter_alignment.sql:/docker-entrypoint-initdb.d/004_postgres_adapter_alignment.sql:ro
       - ./database/migrations/005_secure_auth_supabase_twilio.sql:/docker-entrypoint-initdb.d/005_secure_auth_supabase_twilio.sql:ro
       - ./database/migrations/006_whatsapp_email_otp_login.sql:/docker-entrypoint-initdb.d/006_whatsapp_email_otp_login.sql:ro
+      - ./database/migrations/007_single_org_and_join_requests.sql:/docker-entrypoint-initdb.d/007_single_org_and_join_requests.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-teletrack_user} -d ${POSTGRES_DB:-teletrack_db}"]
       interval: 10s

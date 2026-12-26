@@ -53,7 +53,8 @@ import {
   ClientVisitOutcome,
   LiveAgentLocation,
   FieldTrackingSummary,
-  OrgAuthorization
+  OrgAuthorization,
+  OrgJoinRequest
 } from '@teletrack/shared-types';
 import { IDatabase, OtpChallengeRecord } from './types';
 import { generateOrgCode } from '../utils/security';
@@ -86,6 +87,7 @@ export class MemoryDatabase implements IDatabase {
   public clientVisits: Map<string, ClientVisit> = new Map();
   public orgAuthorizations: Map<string, OrgAuthorization> = new Map();
   public otpChallenges: Map<string, OtpChallengeRecord> = new Map();
+  public orgJoinRequests: Map<string, OrgJoinRequest> = new Map();
 
   private persistPath: string = path.resolve(
     process.env.DATABASE_JSON_PATH ||
@@ -138,7 +140,8 @@ export class MemoryDatabase implements IDatabase {
         locationPings: this.locationPings,
         clientVisits: Array.from(this.clientVisits.entries()),
         orgAuthorizations: Array.from(this.orgAuthorizations.entries()),
-        otpChallenges: Array.from(this.otpChallenges.entries())
+        otpChallenges: Array.from(this.otpChallenges.entries()),
+        orgJoinRequests: Array.from(this.orgJoinRequests.entries())
       };
       fs.mkdirSync(path.dirname(this.persistPath), { recursive: true });
       const tmpPath = `${this.persistPath}.${process.pid}.tmp`;
@@ -181,6 +184,7 @@ export class MemoryDatabase implements IDatabase {
         if (data.clientVisits) this.clientVisits = new Map(data.clientVisits);
         if (data.orgAuthorizations) this.orgAuthorizations = new Map(data.orgAuthorizations);
         if (data.otpChallenges) this.otpChallenges = new Map(data.otpChallenges);
+        if (data.orgJoinRequests) this.orgJoinRequests = new Map(data.orgJoinRequests);
 
         // Ensure all loaded organizations have an orgCode
         for (const [id, o] of this.organizations.entries()) {
@@ -1036,6 +1040,136 @@ export class MemoryDatabase implements IDatabase {
   }
 
   // Organizations & Memberships
+  async findOwnedOrganizationByUserId(userId: string): Promise<Organization | null> {
+    for (const m of this.memberships.values()) {
+      if (m.userId === userId && m.role === 'ORG_OWNER' && m.isActive) {
+        const org = this.organizations.get(m.organizationId);
+        if (org) return { ...org };
+      }
+    }
+    return null;
+  }
+
+  async findOrganizationByAdminEmail(email: string): Promise<Organization | null> {
+    const clean = email.trim().toLowerCase();
+    for (const o of this.organizations.values()) {
+      if (o.adminEmail && o.adminEmail.trim().toLowerCase() === clean) {
+        return { ...o };
+      }
+    }
+    return null;
+  }
+
+  // Org Join Requests (WhatsApp Auth -> Org ID -> Admin Approval)
+  private normalizePhoneDigits(phone: string): string {
+    return phone.replace(/\D/g, '');
+  }
+
+  async listOrgJoinRequests(orgId: string): Promise<OrgJoinRequest[]> {
+    const org = this.organizations.get(orgId);
+    const items = Array.from(this.orgJoinRequests.values())
+      .filter(r => r.organizationId === orgId)
+      .map(r => ({ ...r, organizationName: org?.name }));
+    const rank = (s: string) => (s === 'PENDING' ? 0 : s === 'APPROVED' ? 1 : 2);
+    return items.sort(
+      (a, b) => rank(a.status) - rank(b.status) || b.createdAt.localeCompare(a.createdAt)
+    );
+  }
+
+  async findOrgJoinRequestById(requestId: string): Promise<OrgJoinRequest | null> {
+    const rec = this.orgJoinRequests.get(requestId);
+    if (!rec) return null;
+    const org = this.organizations.get(rec.organizationId);
+    return { ...rec, organizationName: org?.name };
+  }
+
+  async findPendingJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null> {
+    const digits = this.normalizePhoneDigits(phone);
+    for (const r of this.orgJoinRequests.values()) {
+      if (r.status === 'PENDING' && this.normalizePhoneDigits(r.phone) === digits) {
+        const org = this.organizations.get(r.organizationId);
+        return { ...r, organizationName: org?.name };
+      }
+    }
+    return null;
+  }
+
+  async findLatestJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null> {
+    const digits = this.normalizePhoneDigits(phone);
+    const matching = Array.from(this.orgJoinRequests.values())
+      .filter(r => this.normalizePhoneDigits(r.phone) === digits)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (!matching[0]) return null;
+    const org = this.organizations.get(matching[0].organizationId);
+    return { ...matching[0], organizationName: org?.name };
+  }
+
+  async createOrgJoinRequest(data: {
+    organizationId: string;
+    orgCode: string;
+    userId?: string;
+    phone: string;
+    fullName: string;
+    email?: string;
+  }): Promise<OrgJoinRequest> {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const org = this.organizations.get(data.organizationId);
+    const rec: OrgJoinRequest = {
+      id,
+      organizationId: data.organizationId,
+      organizationName: org?.name,
+      orgCode: data.orgCode,
+      userId: data.userId,
+      phone: data.phone.trim(),
+      fullName: data.fullName.trim(),
+      email: data.email ? data.email.trim().toLowerCase() : undefined,
+      status: 'PENDING',
+      createdAt: now,
+      updatedAt: now
+    };
+    this.orgJoinRequests.set(id, rec);
+    this.saveToDisk();
+    return { ...rec };
+  }
+
+  async approveOrgJoinRequest(
+    requestId: string,
+    data: { userId: string; assignedRole: UserRole; reviewedBy: string }
+  ): Promise<OrgJoinRequest | null> {
+    const rec = this.orgJoinRequests.get(requestId);
+    if (!rec || rec.status !== 'PENDING') return null;
+    const now = new Date().toISOString();
+    rec.status = 'APPROVED';
+    rec.userId = data.userId;
+    rec.assignedRole = data.assignedRole;
+    rec.reviewedBy = data.reviewedBy;
+    rec.reviewedAt = now;
+    rec.updatedAt = now;
+    this.orgJoinRequests.set(requestId, rec);
+    this.saveToDisk();
+    const org = this.organizations.get(rec.organizationId);
+    return { ...rec, organizationName: org?.name };
+  }
+
+  async rejectOrgJoinRequest(
+    requestId: string,
+    data: { reviewedBy: string; reason?: string }
+  ): Promise<OrgJoinRequest | null> {
+    const rec = this.orgJoinRequests.get(requestId);
+    if (!rec || rec.status !== 'PENDING') return null;
+    const now = new Date().toISOString();
+    rec.status = 'REJECTED';
+    rec.reviewedBy = data.reviewedBy;
+    rec.reviewedAt = now;
+    rec.rejectionReason = data.reason;
+    rec.updatedAt = now;
+    this.orgJoinRequests.set(requestId, rec);
+    this.saveToDisk();
+    const org = this.organizations.get(rec.organizationId);
+    return { ...rec, organizationName: org?.name };
+  }
+
   async getUserMemberships(userId: string): Promise<OrganizationMembership[]> {
     const list: OrganizationMembership[] = [];
     for (const m of this.memberships.values()) {

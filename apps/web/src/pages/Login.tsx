@@ -10,15 +10,28 @@ import {
   KeyRound,
   Mail,
   MessageSquare,
-  Lock
+  Lock,
+  Clock,
+  CheckCircle2,
+  Building2,
+  XCircle
 } from 'lucide-react';
-import { AuthCapabilities, OtpChannel } from '@teletrack/shared-types';
+import { AuthCapabilities, OrgJoinRequest, OtpChannel } from '@teletrack/shared-types';
 
 type LoginMode = 'password' | 'email_otp' | 'whatsapp';
+type OnboardingStep = null | 'NEEDS_ORG_ID' | 'PENDING_APPROVAL' | 'REJECTED';
 
 export const Login: React.FC = () => {
-  const { login, sendWhatsAppLoginOtp, sendEmailLoginOtp, verifyLoginOtp, resendLoginOtp, client } =
-    useAuth();
+  const {
+    login,
+    sendWhatsAppLoginOtp,
+    submitWhatsAppOrg,
+    checkWhatsAppApproval,
+    sendEmailLoginOtp,
+    verifyLoginOtp,
+    resendLoginOtp,
+    client
+  } = useAuth();
   const navigate = useNavigate();
 
   const [capabilities, setCapabilities] = useState<AuthCapabilities | null>(null);
@@ -34,12 +47,21 @@ export const Login: React.FC = () => {
   const [info, setInfo] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  // Step 2: OTP / 2FA verification state (shared across Email OTP, WhatsApp OTP, and 2FA)
+  // Step 2: OTP / 2FA verification state
   const [mfaChallengeToken, setMfaChallengeToken] = useState<string | null>(null);
   const [otpChannel, setOtpChannel] = useState<OtpChannel>('whatsapp');
   const [maskedDestination, setMaskedDestination] = useState<string>('');
   const [otpCode, setOtpCode] = useState('');
   const [resending, setResending] = useState(false);
+
+  // Step 3: Post-WhatsApp Org ID & Admin Authorization state
+  const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>(null);
+  const [onboardingToken, setOnboardingToken] = useState<string | null>(null);
+  const [verifiedPhoneLabel, setVerifiedPhoneLabel] = useState('');
+  const [joinFullName, setJoinFullName] = useState('');
+  const [joinEmail, setJoinEmail] = useState('');
+  const [pendingRequest, setPendingRequest] = useState<OrgJoinRequest | null>(null);
+  const [checkingApproval, setCheckingApproval] = useState(false);
 
   useEffect(() => {
     client
@@ -54,6 +76,16 @@ export const Login: React.FC = () => {
         // non-fatal
       });
   }, [client]);
+
+  const resetAllFlows = () => {
+    setMfaChallengeToken(null);
+    setOtpCode('');
+    setOnboardingStep(null);
+    setOnboardingToken(null);
+    setPendingRequest(null);
+    setError(null);
+    setInfo(null);
+  };
 
   const enterOtpStep = (res: {
     challengeToken?: string;
@@ -122,11 +154,8 @@ export const Login: React.FC = () => {
     setInfo(null);
     setLoading(true);
     try {
-      const result = await sendWhatsAppLoginOtp(
-        phone.trim(),
-        orgCode.trim() || undefined,
-        preferredPhoneChannel
-      );
+      // Step 1 asks ONLY for phone; Org ID is requested right after WhatsApp auth
+      const result = await sendWhatsAppLoginOtp(phone.trim(), undefined, preferredPhoneChannel);
       if (result.challengeToken) {
         enterOtpStep(result);
       }
@@ -144,12 +173,83 @@ export const Login: React.FC = () => {
     setInfo(null);
     setLoading(true);
     try {
-      await verifyLoginOtp(mfaChallengeToken, otpCode.trim());
-      navigate('/');
+      const res = await verifyLoginOtp(mfaChallengeToken, otpCode.trim());
+      if (res.onboardingRequired && res.onboardingToken) {
+        setMfaChallengeToken(null);
+        setOtpCode('');
+        setOnboardingToken(res.onboardingToken);
+        setVerifiedPhoneLabel(res.maskedPhone || res.phone || maskedDestination);
+        if (res.user?.fullName) setJoinFullName(res.user.fullName);
+        if (res.user?.email && !res.user.email.endsWith('.local')) setJoinEmail(res.user.email);
+        if (res.pendingRequest) setPendingRequest(res.pendingRequest);
+        setOnboardingStep(res.onboardingStatus || 'NEEDS_ORG_ID');
+        setInfo(
+          res.onboardingStatus === 'PENDING_APPROVAL'
+            ? 'Your WhatsApp number is verified and awaiting approval from your Organization Admin.'
+            : 'WhatsApp verified! Enter your Organization ID to sign in or request access.'
+        );
+      } else {
+        navigate('/');
+      }
     } catch (err: any) {
       setError(err.message || 'Invalid verification code');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSubmitOrgId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!onboardingToken) return;
+    setError(null);
+    setInfo(null);
+    setLoading(true);
+    try {
+      const res = await submitWhatsAppOrg({
+        onboardingToken,
+        orgCode: orgCode.trim(),
+        fullName: joinFullName.trim() || undefined,
+        email: joinEmail.trim() || undefined
+      });
+      if (!res.onboardingRequired && res.token) {
+        navigate('/');
+        return;
+      }
+      if (res.pendingRequest) setPendingRequest(res.pendingRequest);
+      setOnboardingStep(res.onboardingStatus || 'PENDING_APPROVAL');
+      setInfo('Access request submitted! An Organization Admin will review and assign your role.');
+    } catch (err: any) {
+      setError(err.message || 'Failed to verify Organization ID');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCheckApproval = async () => {
+    if (!onboardingToken) return;
+    setError(null);
+    setInfo(null);
+    setCheckingApproval(true);
+    try {
+      const res = await checkWhatsAppApproval(onboardingToken);
+      if (!res.onboardingRequired && res.token) {
+        navigate('/');
+        return;
+      }
+      if (res.pendingRequest) setPendingRequest(res.pendingRequest);
+      setOnboardingStep(res.onboardingStatus || 'PENDING_APPROVAL');
+      if (res.onboardingStatus === 'PENDING_APPROVAL') {
+        setInfo('Still awaiting authorization from your Organization Admin. Please check again shortly.');
+      } else if (res.onboardingStatus === 'REJECTED') {
+        setError(
+          res.pendingRequest?.rejectionReason ||
+            'Your access request was declined by the Organization Admin.'
+        );
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to check approval status');
+    } finally {
+      setCheckingApproval(false);
     }
   };
 
@@ -194,6 +294,8 @@ export const Login: React.FC = () => {
       ? 'Email Login Verification'
       : 'SMS Verification (Twilio)';
 
+  const inSecondaryStep = Boolean(mfaChallengeToken || onboardingStep);
+
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col justify-center py-12 sm:px-6 lg:px-8">
       <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
@@ -209,7 +311,7 @@ export const Login: React.FC = () => {
       <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
         <div className="bg-white py-8 px-6 shadow-xl rounded-2xl sm:px-10 border border-slate-100">
           {/* Login Mode Tabs */}
-          {!mfaChallengeToken && (
+          {!inSecondaryStep && (
             <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl mb-5 text-xs font-semibold">
               <button
                 type="button"
@@ -276,7 +378,194 @@ export const Login: React.FC = () => {
             </div>
           )}
 
-          {mfaChallengeToken ? (
+          {/* STEP 3A: Post-WhatsApp Auth -> Enter Organization ID */}
+          {onboardingStep === 'NEEDS_ORG_ID' ? (
+            <form className="space-y-4" onSubmit={handleSubmitOrgId}>
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-2 text-xs text-emerald-800">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span>
+                  WhatsApp Verified: <strong className="font-mono">{verifiedPhoneLabel}</strong>
+                </span>
+              </div>
+
+              <div className="text-center space-y-1">
+                <div className="inline-flex items-center justify-center h-10 w-10 rounded-full bg-indigo-50 text-indigo-600">
+                  <Building2 className="h-5 w-5" />
+                </div>
+                <h3 className="text-lg font-bold text-slate-900">Enter Your Organization ID</h3>
+                <p className="text-xs text-slate-500">
+                  Approved members sign in immediately. New users will be routed to the Organization Admin for authorization & role assignment.
+                </p>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="join-org-code"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Organization ID (Org ID) *
+                </label>
+                <div className="relative mt-1">
+                  <KeyRound className="h-4 w-4 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    id="join-org-code"
+                    type="text"
+                    required
+                    value={orgCode}
+                    onChange={e => setOrgCode(e.target.value.toUpperCase())}
+                    placeholder="e.g. ORG-ACME-3333"
+                    className="block w-full rounded-lg border border-slate-300 pl-9 pr-3.5 py-2.5 text-sm font-mono font-semibold text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="join-full-name"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Your Full Name <span className="text-slate-400 font-normal normal-case">(Required if requesting new access)</span>
+                </label>
+                <input
+                  id="join-full-name"
+                  type="text"
+                  value={joinFullName}
+                  onChange={e => setJoinFullName(e.target.value)}
+                  placeholder="e.g. Rohan Verma"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="join-email"
+                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
+                >
+                  Work Email <span className="text-slate-400 font-normal normal-case">(Optional)</span>
+                </label>
+                <input
+                  id="join-email"
+                  type="email"
+                  value={joinEmail}
+                  onChange={e => setJoinEmail(e.target.value)}
+                  placeholder="rohan@company.com"
+                  className="mt-1 block w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || !orgCode.trim()}
+                className="w-full flex justify-center py-2.5 px-4 rounded-lg shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition"
+              >
+                {loading ? 'Submitting...' : 'Continue with Organization ID'}
+              </button>
+
+              <button
+                type="button"
+                onClick={resetAllFlows}
+                className="w-full flex items-center justify-center gap-1 text-xs text-slate-500 hover:text-slate-800 font-medium pt-1"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Start Over</span>
+              </button>
+            </form>
+          ) : onboardingStep === 'PENDING_APPROVAL' || onboardingStep === 'REJECTED' ? (
+            /* STEP 3B: Awaiting Organization Admin Approval & Role Assignment */
+            <div className="space-y-5 text-center">
+              <div
+                className={`inline-flex items-center justify-center h-12 w-12 rounded-full mx-auto ${
+                  onboardingStep === 'REJECTED'
+                    ? 'bg-rose-50 text-rose-600'
+                    : 'bg-amber-50 text-amber-600'
+                }`}
+              >
+                {onboardingStep === 'REJECTED' ? (
+                  <XCircle className="h-7 w-7" />
+                ) : (
+                  <Clock className="h-7 w-7" />
+                )}
+              </div>
+
+              <div>
+                <h3 className="text-lg font-bold text-slate-900">
+                  {onboardingStep === 'REJECTED'
+                    ? 'Access Request Declined'
+                    : 'Awaiting Organization Admin Approval'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-1 leading-relaxed">
+                  {onboardingStep === 'REJECTED'
+                    ? 'The organization administrator declined this request. Contact your administrator for assistance.'
+                    : 'Your WhatsApp number is verified. An Owner or Admin of your organization must authorize your access and assign your role (Executive, Manager, or Admin).'}
+                </p>
+              </div>
+
+              {pendingRequest && (
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-left text-xs space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-semibold uppercase">Organization</span>
+                    <span className="font-bold text-slate-900">
+                      {pendingRequest.organizationName || pendingRequest.orgCode}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-semibold uppercase">Org ID</span>
+                    <span className="font-mono font-bold text-indigo-700">{pendingRequest.orgCode}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-semibold uppercase">Verified Mobile</span>
+                    <span className="font-mono text-slate-700">{verifiedPhoneLabel || pendingRequest.phone}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-400 font-semibold uppercase">Status</span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                        onboardingStep === 'REJECTED'
+                          ? 'bg-rose-100 text-rose-700'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {pendingRequest.status}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {onboardingStep === 'PENDING_APPROVAL' ? (
+                <button
+                  type="button"
+                  disabled={checkingApproval}
+                  onClick={handleCheckApproval}
+                  className="w-full flex justify-center items-center gap-2 py-2.5 px-4 rounded-lg shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition"
+                >
+                  <RefreshCw className={`h-4 w-4 ${checkingApproval ? 'animate-spin' : ''}`} />
+                  <span>{checkingApproval ? 'Checking Status...' : 'Check Approval Status'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnboardingStep('NEEDS_ORG_ID');
+                    setError(null);
+                    setInfo(null);
+                  }}
+                  className="w-full py-2.5 px-4 rounded-lg text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 transition"
+                >
+                  Try Another Organization ID
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={resetAllFlows}
+                className="w-full flex items-center justify-center gap-1 text-xs text-slate-500 hover:text-slate-800 font-medium"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Sign In</span>
+              </button>
+            </div>
+          ) : mfaChallengeToken ? (
+            /* STEP 2: OTP Verification (WhatsApp, Email OTP, or SMS) */
             <form className="space-y-5" onSubmit={handleVerifyOtp}>
               <div className="text-center space-y-1">
                 <div
@@ -329,18 +618,13 @@ export const Login: React.FC = () => {
                 disabled={loading || otpCode.length < 4}
                 className="w-full flex justify-center py-2.5 px-4 border border-transparent rounded-lg shadow-sm text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 transition"
               >
-                {loading ? 'Verifying Code...' : 'Verify & Sign In'}
+                {loading ? 'Verifying Code...' : 'Verify Code'}
               </button>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 text-xs">
                 <button
                   type="button"
-                  onClick={() => {
-                    setMfaChallengeToken(null);
-                    setOtpCode('');
-                    setError(null);
-                    setInfo(null);
-                  }}
+                  onClick={resetAllFlows}
                   className="inline-flex items-center gap-1 text-slate-500 hover:text-slate-800 font-medium"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
@@ -503,28 +787,8 @@ export const Login: React.FC = () => {
             </form>
           ) : (
             <form className="space-y-4" onSubmit={handleWhatsAppSubmit}>
-              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-xs text-emerald-900">
-                Receive an instant 6-digit login code on <strong>WhatsApp</strong> via Twilio (or switch to SMS) using your registered mobile number.
-              </div>
-
-              <div>
-                <label
-                  htmlFor="wa-org-code"
-                  className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
-                >
-                  Organization ID <span className="text-slate-400 font-normal normal-case">(Optional)</span>
-                </label>
-                <div className="relative mt-1">
-                  <KeyRound className="h-4 w-4 text-slate-400 absolute left-3 top-3" />
-                  <input
-                    id="wa-org-code"
-                    type="text"
-                    value={orgCode}
-                    onChange={e => setOrgCode(e.target.value.toUpperCase())}
-                    placeholder="e.g. ORG-ACME-3333"
-                    className="block w-full rounded-lg border border-slate-300 pl-9 pr-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
-                  />
-                </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-xs text-emerald-900 leading-relaxed">
+                Verify your mobile number via <strong>WhatsApp (Twilio)</strong>. Next, enter your <strong>Organization ID</strong> — approved members enter immediately, and new members wait for Admin role authorization.
               </div>
 
               <div>
@@ -532,7 +796,7 @@ export const Login: React.FC = () => {
                   htmlFor="wa-phone"
                   className="block text-xs font-semibold uppercase tracking-wider text-slate-700"
                 >
-                  Registered Mobile Number (WhatsApp)
+                  Mobile Number (WhatsApp)
                 </label>
                 <input
                   id="wa-phone"
@@ -544,6 +808,9 @@ export const Login: React.FC = () => {
                   placeholder="+919876543210"
                   className="mt-1 block w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm font-mono text-slate-900 shadow-sm focus:border-emerald-500 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 />
+                <p className="text-[11px] text-slate-400 mt-1">
+                  One phone number can belong to only one organization.
+                </p>
               </div>
 
               <div className="flex items-center gap-2 text-xs">
@@ -590,7 +857,7 @@ export const Login: React.FC = () => {
           )}
 
           {/* Quick Demo Fill Buttons (only enabled in development / explicit env flag) */}
-          {showDemoAccounts && !mfaChallengeToken && loginMode === 'password' && (
+          {showDemoAccounts && !inSecondaryStep && loginMode === 'password' && (
             <div className="mt-6 pt-6 border-t border-slate-100">
               <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2.5 text-center">
                 Dev Quick-Fill Accounts

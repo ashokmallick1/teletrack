@@ -75,6 +75,28 @@ orgRouter.post(
       return;
     }
 
+    // Enforce 1-admin-1-org: non-SuperAdmin users may own at most one organization
+    if (!req.user!.isSuperAdmin) {
+      const alreadyOwned = await db.findOwnedOrganizationByUserId(req.user!.id);
+      if (alreadyOwned) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'An administrator can own only one organization.'
+        });
+        return;
+      }
+    }
+
+    const effectiveAdminEmail = (adminEmail || req.user!.email).toLowerCase().trim();
+    const existingOrgForEmail = await db.findOrganizationByAdminEmail(effectiveAdminEmail);
+    if (existingOrgForEmail) {
+      res.status(409).json({
+        error: 'Conflict',
+        message: 'This admin email already owns an organization. One admin can own only one organization.'
+      });
+      return;
+    }
+
     const baseSlug = (slug || name)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')

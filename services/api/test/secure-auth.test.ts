@@ -624,49 +624,148 @@ describe('Secure Auth: Pre-Approved Org Allowlist, Org IDs, 4-Tier Roles, Twilio
         throw new Error(`Unexpected Twilio fetch: ${url}`);
       });
 
-      // Unknown mobile returns 404
-      const unknownRes = await request(app)
+      // Brand-new phone completes WhatsApp OTP -> asks for Org ID -> pending admin approval -> role assignment -> access granted!
+      const newPhoneSend = await request(app)
         .post('/api/v1/auth/whatsapp/send-otp')
-        .send({ phone: '+919999900000' });
-      expect(unknownRes.status).toBe(404);
-
-      // Registered owner mobile triggers WhatsApp Authentication template via Twilio
-      const sendRes = await request(app)
-        .post('/api/v1/auth/whatsapp/send-otp')
-        .send({ phone: '+919876501234', orgCode: novaOrgCode, channel: 'whatsapp' });
-      expect(sendRes.status).toBe(200);
-      expect(sendRes.body.mfaRequired).toBe(true);
-      expect(sendRes.body.channel).toBe('whatsapp');
-      expect(sendRes.body.challengeToken).toBeDefined();
-      expect(lastSentOtp).toMatch(/^\d{6}$/);
+        .send({ phone: '+919800112233', channel: 'whatsapp' });
+      expect(newPhoneSend.status).toBe(200);
+      expect(newPhoneSend.body.mfaRequired).toBe(true);
+      expect(newPhoneSend.body.channel).toBe('whatsapp');
+      const newPhoneOtp = lastSentOtp;
+      expect(newPhoneOtp).toMatch(/^\d{6}$/);
 
       const firstParams = new URLSearchParams(sentBodies[0]);
-      expect(firstParams.get('To')).toBe('whatsapp:+919876501234');
+      expect(firstParams.get('To')).toBe('whatsapp:+919800112233');
       expect(firstParams.get('From')).toBe('whatsapp:+18316037224');
       expect(firstParams.get('ContentSid')).toBe('HXa47ac9606e14a9fee50047f4c34ca7fa');
 
       // Challenge token cannot bypass requireUserAuth
       const bypass = await request(app)
         .get('/api/v1/auth/me')
-        .set('Authorization', `Bearer ${sendRes.body.challengeToken}`);
+        .set('Authorization', `Bearer ${newPhoneSend.body.challengeToken}`);
       expect(bypass.status).toBe(401);
 
       // Resend can switch cleanly to SMS
       const smsResend = await request(app)
         .post('/api/v1/auth/resend-otp')
-        .send({ challengeToken: sendRes.body.challengeToken, channel: 'sms' });
+        .send({ challengeToken: newPhoneSend.body.challengeToken, channel: 'sms' });
       expect(smsResend.status).toBe(200);
       expect(smsResend.body.channel).toBe('sms');
 
-      // Complete login with the generated 6-digit OTP
-      const verifyRes = await request(app)
+      // Verify OTP -> returns NEEDS_ORG_ID onboardingToken (NOT a full access token!)
+      const newPhoneVerify = await request(app)
         .post('/api/v1/auth/verify-otp')
         .send({ challengeToken: smsResend.body.challengeToken, code: lastSentOtp });
-      expect(verifyRes.status).toBe(200);
-      expect(verifyRes.body.mfaRequired).toBe(false);
-      expect(verifyRes.body.token).toBeDefined();
-      expect(verifyRes.body.user.email).toBe('owner@novatech.io');
-      expect(verifyRes.body.activeOrganizationId).toBe(novaOrgId);
+      expect(newPhoneVerify.status).toBe(200);
+      expect(newPhoneVerify.body.onboardingRequired).toBe(true);
+      expect(newPhoneVerify.body.onboardingStatus).toBe('NEEDS_ORG_ID');
+      expect(newPhoneVerify.body.token).toBeUndefined();
+      expect(newPhoneVerify.body.onboardingToken).toBeDefined();
+
+      // CRITICAL: onboardingToken MUST be rejected by requireUserAuth
+      const onboardingBypass = await request(app)
+        .get('/api/v1/auth/me')
+        .set('Authorization', `Bearer ${newPhoneVerify.body.onboardingToken}`);
+      expect(onboardingBypass.status).toBe(401);
+
+      // Submit Org ID -> creates PENDING_APPROVAL join request
+      const submitOrgRes = await request(app)
+        .post('/api/v1/auth/whatsapp/submit-org')
+        .send({
+          onboardingToken: newPhoneVerify.body.onboardingToken,
+          orgCode: novaOrgCode,
+          fullName: 'Rohan WhatsApp',
+          email: 'rohan.wa@novatech.io'
+        });
+      expect(submitOrgRes.status).toBe(201);
+      expect(submitOrgRes.body.onboardingStatus).toBe('PENDING_APPROVAL');
+      expect(submitOrgRes.body.pendingRequest.orgCode).toBe(novaOrgCode);
+      const joinRequestId = submitOrgRes.body.pendingRequest.id;
+
+      // While pending, check-approval still returns PENDING_APPROVAL without a token
+      const stillPending = await request(app)
+        .post('/api/v1/auth/whatsapp/check-approval')
+        .send({ onboardingToken: newPhoneVerify.body.onboardingToken });
+      expect(stillPending.status).toBe(200);
+      expect(stillPending.body.onboardingStatus).toBe('PENDING_APPROVAL');
+      expect(stillPending.body.token).toBeUndefined();
+
+      // Org Admin sees the pending request
+      const listReqs = await request(app)
+        .get('/api/v1/employees/join-requests')
+        .set('Authorization', `Bearer ${novaAdminToken}`)
+        .set('x-organization-id', novaOrgId);
+      expect(listReqs.status).toBe(200);
+      expect(listReqs.body.some((r: any) => r.id === joinRequestId && r.status === 'PENDING')).toBe(true);
+
+      // ORG_ADMIN cannot approve with ORG_ADMIN role (4-tier hierarchy enforced!)
+      const adminEscalation = await request(app)
+        .post(`/api/v1/employees/join-requests/${joinRequestId}/approve`)
+        .set('Authorization', `Bearer ${novaAdminToken}`)
+        .set('x-organization-id', novaOrgId)
+        .send({ role: 'ORG_ADMIN' });
+      expect(adminEscalation.status).toBe(403);
+
+      // ORG_ADMIN approves and assigns MANAGER role
+      const approveRes = await request(app)
+        .post(`/api/v1/employees/join-requests/${joinRequestId}/approve`)
+        .set('Authorization', `Bearer ${novaAdminToken}`)
+        .set('x-organization-id', novaOrgId)
+        .send({ role: 'MANAGER' });
+      expect(approveRes.status).toBe(200);
+      expect(approveRes.body.membership.role).toBe('MANAGER');
+
+      // Now check-approval grants full access token!
+      const approvedCheck = await request(app)
+        .post('/api/v1/auth/whatsapp/check-approval')
+        .send({ onboardingToken: newPhoneVerify.body.onboardingToken });
+      expect(approvedCheck.status).toBe(200);
+      expect(approvedCheck.body.onboardingRequired).toBe(false);
+      expect(approvedCheck.body.token).toBeDefined();
+      expect(approvedCheck.body.activeOrganizationId).toBe(novaOrgId);
+
+      // RULE: One phone number can be part of ONLY ONE org — submitting another org's ID is rejected (403)
+      const secondOrgAttempt = await request(app)
+        .post('/api/v1/auth/whatsapp/submit-org')
+        .send({
+          onboardingToken: newPhoneVerify.body.onboardingToken,
+          orgCode: 'ORG-ACME-3301'
+        });
+      expect(secondOrgAttempt.status).toBe(403);
+
+      // Inviting another user with an already-registered phone number is rejected (409)
+      const dupPhoneInvite = await request(app)
+        .post('/api/v1/employees/invitations')
+        .set('Authorization', `Bearer ${novaOwnerToken}`)
+        .set('x-organization-id', novaOrgId)
+        .send({
+          fullName: 'Duplicate Phone User',
+          email: 'dupphone@novatech.io',
+          phone: '+919800112233',
+          role: 'EXECUTIVE'
+        });
+      expect(dupPhoneInvite.status).toBe(409);
+
+      // RULE: One admin can own ONLY ONE org — NovaTech owner cannot create a second org even if env-allowlisted
+      process.env.PREAPPROVED_ORG_ADMIN_EMAILS = 'owner@novatech.io';
+      const secondOwnedOrg = await request(app)
+        .post('/api/v1/organizations')
+        .set('Authorization', `Bearer ${novaOwnerToken}`)
+        .send({ name: 'Second Illegal Org' });
+      expect(secondOwnedOrg.status).toBe(409);
+
+      // Returning approved member entering their own Org ID after WhatsApp auth gets immediate access
+      const returningSend = await request(app)
+        .post('/api/v1/auth/whatsapp/send-otp')
+        .send({ phone: '+919876501234', orgCode: novaOrgCode, channel: 'whatsapp' });
+      expect(returningSend.status).toBe(200);
+      const returningVerify = await request(app)
+        .post('/api/v1/auth/verify-otp')
+        .send({ challengeToken: returningSend.body.challengeToken, code: lastSentOtp });
+      expect(returningVerify.status).toBe(200);
+      expect(returningVerify.body.token).toBeDefined();
+      expect(returningVerify.body.user.email).toBe('owner@novatech.io');
+      expect(returningVerify.body.activeOrganizationId).toBe(novaOrgId);
     });
 
     it('completes passwordless Email OTP login via Supabase Auth', async () => {

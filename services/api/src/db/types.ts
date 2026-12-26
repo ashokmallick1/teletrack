@@ -47,7 +47,8 @@ import {
   ClientVisitOutcome,
   LiveAgentLocation,
   FieldTrackingSummary,
-  OrgAuthorization
+  OrgAuthorization,
+  OrgJoinRequest
 } from '@teletrack/shared-types';
 
 export interface OtpChallengeRecord {
@@ -121,6 +122,8 @@ export interface IDatabase {
 
   // Organizations & Memberships
   getUserMemberships(userId: string): Promise<OrganizationMembership[]>;
+  findOwnedOrganizationByUserId(userId: string): Promise<Organization | null>;
+  findOrganizationByAdminEmail(email: string): Promise<Organization | null>;
   getOrganizationById(orgId: string): Promise<Organization | null>;
   getOrganizationBySlug(slug: string): Promise<Organization | null>;
   getOrganizationByCode(orgCode: string): Promise<Organization | null>;
@@ -140,6 +143,28 @@ export interface IDatabase {
   createMembership(data: { organizationId: string; userId: string; role: UserRole; teamId?: string; employeeCode?: string }): Promise<OrganizationMembership>;
   updateMembership(orgId: string, membershipId: string, data: { role?: UserRole; teamId?: string | null; employeeCode?: string; isActive?: boolean }): Promise<OrganizationMembership | null>;
   
+  // Org Join Requests (WhatsApp Auth -> Org ID -> Admin Approval)
+  listOrgJoinRequests(orgId: string): Promise<OrgJoinRequest[]>;
+  findOrgJoinRequestById(requestId: string): Promise<OrgJoinRequest | null>;
+  findPendingJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null>;
+  findLatestJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null>;
+  createOrgJoinRequest(data: {
+    organizationId: string;
+    orgCode: string;
+    userId?: string;
+    phone: string;
+    fullName: string;
+    email?: string;
+  }): Promise<OrgJoinRequest>;
+  approveOrgJoinRequest(
+    requestId: string,
+    data: { userId: string; assignedRole: UserRole; reviewedBy: string }
+  ): Promise<OrgJoinRequest | null>;
+  rejectOrgJoinRequest(
+    requestId: string,
+    data: { reviewedBy: string; reason?: string }
+  ): Promise<OrgJoinRequest | null>;
+
   // Teams
   getTeams(orgId: string): Promise<Team[]>;
   createTeam(data: { organizationId: string; name: string; description?: string }): Promise<Team>;

@@ -99,8 +99,33 @@ export interface AuthCapabilities {
   allowlistRequired: boolean;
 }
 
+export type OrgJoinRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface OrgJoinRequest {
+  id: string;
+  organizationId: string;
+  organizationName?: string;
+  orgCode: string;
+  userId?: string;
+  phone: string;
+  fullName: string;
+  email?: string;
+  status: OrgJoinRequestStatus;
+  assignedRole?: UserRole;
+  reviewedBy?: string;
+  reviewedAt?: string;
+  rejectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AuthLoginResponse {
   mfaRequired: boolean;
+  onboardingRequired?: boolean;
+  onboardingStatus?: 'NEEDS_ORG_ID' | 'PENDING_APPROVAL' | 'REJECTED';
+  onboardingToken?: string;
+  phone?: string;
+  pendingRequest?: OrgJoinRequest;
   token?: string;
   user?: UserProfile;
   memberships?: OrganizationMembership[];

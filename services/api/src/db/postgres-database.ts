@@ -43,7 +43,8 @@ import {
   ClientVisitOutcome,
   LiveAgentLocation,
   FieldTrackingSummary,
-  OrgAuthorization
+  OrgAuthorization,
+  OrgJoinRequest
 } from '@teletrack/shared-types';
 import crypto from 'crypto';
 import { IDatabase, OtpChallengeRecord } from './types';
@@ -202,6 +203,26 @@ function mapOtpChallenge(r: any): OtpChallengeRecord {
     expiresAt: toIso(r.expires_at),
     consumedAt: toOptIso(r.consumed_at),
     createdAt: toIso(r.created_at)
+  };
+}
+
+function mapOrgJoinRequest(r: any): OrgJoinRequest {
+  return {
+    id: r.id,
+    organizationId: r.organization_id,
+    organizationName: r.organization_name ?? undefined,
+    orgCode: r.org_code,
+    userId: r.user_id ?? undefined,
+    phone: r.phone,
+    fullName: r.full_name,
+    email: r.email ?? undefined,
+    status: r.status,
+    assignedRole: r.assigned_role ?? undefined,
+    reviewedBy: r.reviewed_by ?? undefined,
+    reviewedAt: toOptIso(r.reviewed_at),
+    rejectionReason: r.rejection_reason ?? undefined,
+    createdAt: toIso(r.created_at),
+    updatedAt: toIso(r.updated_at)
   };
 }
 
@@ -664,6 +685,146 @@ export class PostgresDatabase implements IDatabase {
   }
 
   // Organizations & Memberships
+  async findOwnedOrganizationByUserId(userId: string): Promise<Organization | null> {
+    const res = await this.pool.query(
+      `SELECT o.*
+       FROM organizations o
+       JOIN organization_memberships m ON m.organization_id = o.id
+       WHERE m.user_id = $1 AND m.role = 'ORG_OWNER' AND m.is_active = TRUE
+       LIMIT 1`,
+      [userId]
+    );
+    return res.rows[0] ? mapOrg(res.rows[0]) : null;
+  }
+
+  async findOrganizationByAdminEmail(email: string): Promise<Organization | null> {
+    const res = await this.pool.query(
+      'SELECT * FROM organizations WHERE LOWER(admin_email) = LOWER($1) LIMIT 1',
+      [email.trim()]
+    );
+    return res.rows[0] ? mapOrg(res.rows[0]) : null;
+  }
+
+  // Org Join Requests (WhatsApp Auth -> Org ID -> Admin Approval)
+  async listOrgJoinRequests(orgId: string): Promise<OrgJoinRequest[]> {
+    const res = await this.pool.query(
+      `SELECT r.*, o.name AS organization_name
+       FROM org_join_requests r
+       JOIN organizations o ON o.id = r.organization_id
+       WHERE r.organization_id = $1
+       ORDER BY CASE WHEN r.status = 'PENDING' THEN 0 WHEN r.status = 'APPROVED' THEN 1 ELSE 2 END,
+                r.created_at DESC`,
+      [orgId]
+    );
+    return res.rows.map(mapOrgJoinRequest);
+  }
+
+  async findOrgJoinRequestById(requestId: string): Promise<OrgJoinRequest | null> {
+    const res = await this.pool.query(
+      `SELECT r.*, o.name AS organization_name
+       FROM org_join_requests r
+       JOIN organizations o ON o.id = r.organization_id
+       WHERE r.id = $1
+       LIMIT 1`,
+      [requestId]
+    );
+    return res.rows[0] ? mapOrgJoinRequest(res.rows[0]) : null;
+  }
+
+  async findPendingJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null> {
+    const normalized = phone.replace(/[^0-9+]/g, '');
+    const res = await this.pool.query(
+      `SELECT r.*, o.name AS organization_name
+       FROM org_join_requests r
+       JOIN organizations o ON o.id = r.organization_id
+       WHERE r.status = 'PENDING'
+         AND REGEXP_REPLACE(r.phone, '[^0-9+]', '', 'g') = $1
+       LIMIT 1`,
+      [normalized]
+    );
+    return res.rows[0] ? mapOrgJoinRequest(res.rows[0]) : null;
+  }
+
+  async findLatestJoinRequestByPhone(phone: string): Promise<OrgJoinRequest | null> {
+    const normalized = phone.replace(/[^0-9+]/g, '');
+    const res = await this.pool.query(
+      `SELECT r.*, o.name AS organization_name
+       FROM org_join_requests r
+       JOIN organizations o ON o.id = r.organization_id
+       WHERE REGEXP_REPLACE(r.phone, '[^0-9+]', '', 'g') = $1
+       ORDER BY r.created_at DESC
+       LIMIT 1`,
+      [normalized]
+    );
+    return res.rows[0] ? mapOrgJoinRequest(res.rows[0]) : null;
+  }
+
+  async createOrgJoinRequest(data: {
+    organizationId: string;
+    orgCode: string;
+    userId?: string;
+    phone: string;
+    fullName: string;
+    email?: string;
+  }): Promise<OrgJoinRequest> {
+    const res = await this.pool.query(
+      `INSERT INTO org_join_requests (organization_id, org_code, user_id, phone, full_name, email, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'PENDING')
+       RETURNING *`,
+      [
+        data.organizationId,
+        data.orgCode,
+        data.userId ?? null,
+        data.phone.trim(),
+        data.fullName.trim(),
+        data.email ? data.email.trim().toLowerCase() : null
+      ]
+    );
+    const org = await this.getOrganizationById(data.organizationId);
+    return mapOrgJoinRequest({ ...res.rows[0], organization_name: org?.name });
+  }
+
+  async approveOrgJoinRequest(
+    requestId: string,
+    data: { userId: string; assignedRole: UserRole; reviewedBy: string }
+  ): Promise<OrgJoinRequest | null> {
+    const res = await this.pool.query(
+      `UPDATE org_join_requests
+       SET status = 'APPROVED',
+           user_id = $1,
+           assigned_role = $2,
+           reviewed_by = $3,
+           reviewed_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $4 AND status = 'PENDING'
+       RETURNING *`,
+      [data.userId, data.assignedRole, data.reviewedBy, requestId]
+    );
+    if (!res.rows[0]) return null;
+    const org = await this.getOrganizationById(res.rows[0].organization_id);
+    return mapOrgJoinRequest({ ...res.rows[0], organization_name: org?.name });
+  }
+
+  async rejectOrgJoinRequest(
+    requestId: string,
+    data: { reviewedBy: string; reason?: string }
+  ): Promise<OrgJoinRequest | null> {
+    const res = await this.pool.query(
+      `UPDATE org_join_requests
+       SET status = 'REJECTED',
+           reviewed_by = $1,
+           reviewed_at = NOW(),
+           rejection_reason = $2,
+           updated_at = NOW()
+       WHERE id = $3 AND status = 'PENDING'
+       RETURNING *`,
+      [data.reviewedBy, data.reason ?? null, requestId]
+    );
+    if (!res.rows[0]) return null;
+    const org = await this.getOrganizationById(res.rows[0].organization_id);
+    return mapOrgJoinRequest({ ...res.rows[0], organization_name: org?.name });
+  }
+
   async getUserMemberships(userId: string): Promise<OrganizationMembership[]> {
     const res = await this.pool.query(
       `SELECT m.*,

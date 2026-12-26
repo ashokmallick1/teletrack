@@ -29,6 +29,8 @@ interface AuthContextType {
   isLoading: boolean;
   login: (email: string, password: string, orgCode?: string, channel?: 'whatsapp' | 'sms') => Promise<AuthLoginResponse>;
   sendWhatsAppLoginOtp: (phone: string, orgCode?: string, channel?: 'whatsapp' | 'sms') => Promise<AuthLoginResponse>;
+  submitWhatsAppOrg: (data: { onboardingToken: string; orgCode: string; fullName?: string; email?: string }) => Promise<AuthLoginResponse>;
+  checkWhatsAppApproval: (onboardingToken: string) => Promise<AuthLoginResponse>;
   sendEmailLoginOtp: (email: string, orgCode?: string) => Promise<AuthLoginResponse>;
   verifyLoginOtp: (challengeToken: string, code: string) => Promise<AuthLoginResponse>;
   resendLoginOtp: (
@@ -225,6 +227,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     [client]
   );
 
+  const submitWhatsAppOrg = useCallback(
+    async (data: { onboardingToken: string; orgCode: string; fullName?: string; email?: string }) => {
+      const res = await client.submitWhatsAppOrg(data);
+      if (!res.onboardingRequired && res.token) {
+        await completeSession(res);
+      }
+      return res;
+    },
+    [client, completeSession]
+  );
+
+  const checkWhatsAppApproval = useCallback(
+    async (onboardingToken: string) => {
+      const res = await client.checkWhatsAppApproval(onboardingToken);
+      if (!res.onboardingRequired && res.token) {
+        await completeSession(res);
+      }
+      return res;
+    },
+    [client, completeSession]
+  );
+
   const sendEmailLoginOtp = useCallback(
     async (email: string, orgCode?: string) => {
       return client.sendEmailLoginOtp(email, orgCode);
@@ -235,7 +259,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const verifyLoginOtp = useCallback(
     async (challengeToken: string, code: string): Promise<AuthLoginResponse> => {
       const data = await client.verifyLoginOtp(challengeToken, code);
-      await completeSession(data);
+      if (!data.onboardingRequired && data.token) {
+        await completeSession(data);
+      }
       return data;
     },
     [client, completeSession]
@@ -309,6 +335,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isLoading,
       login,
       sendWhatsAppLoginOtp,
+      submitWhatsAppOrg,
+      checkWhatsAppApproval,
       sendEmailLoginOtp,
       verifyLoginOtp,
       resendLoginOtp,
@@ -329,6 +357,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       isLoading,
       login,
       sendWhatsAppLoginOtp,
+      submitWhatsAppOrg,
+      checkWhatsAppApproval,
       sendEmailLoginOtp,
       verifyLoginOtp,
       resendLoginOtp,

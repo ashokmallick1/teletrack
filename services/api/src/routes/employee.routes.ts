@@ -49,6 +49,16 @@ const resetPasswordSchema = z.object({
   password: z.string().min(8).max(200).optional()
 });
 
+const approveJoinRequestSchema = z.object({
+  role: z.enum(['ORG_ADMIN', 'MANAGER', 'EXECUTIVE', 'EMPLOYEE']).default('EXECUTIVE'),
+  teamId: z.guid().optional(),
+  employeeCode: z.string().max(40).optional()
+});
+
+const rejectJoinRequestSchema = z.object({
+  reason: z.string().max(300).optional()
+});
+
 /**
  * Prevent an org admin from mutating global credentials of a super admin or a user
  * who belongs to another organization.
@@ -85,6 +95,207 @@ employeeRouter.get(
   })
 );
 
+/**
+ * GET /api/v1/employees/join-requests
+ * Lists WhatsApp-authenticated access requests waiting for admin role assignment.
+ */
+employeeRouter.get(
+  '/join-requests',
+  requireUserAuth,
+  requireOrgMember,
+  requireRole(['ORG_OWNER', 'ORG_ADMIN']),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const db = getDatabase();
+    const requests = await db.listOrgJoinRequests(req.organizationId!);
+    res.json(requests);
+  })
+);
+
+/**
+ * POST /api/v1/employees/join-requests/:requestId/approve
+ * Org Owner/Admin authorizes a WhatsApp-verified user and assigns their role.
+ */
+employeeRouter.post(
+  '/join-requests/:requestId/approve',
+  requireUserAuth,
+  requireOrgMember,
+  requireRole(['ORG_OWNER', 'ORG_ADMIN']),
+  validateBody(approveJoinRequestSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const { requestId } = req.params;
+    const { role, teamId, employeeCode } = req.body;
+    const db = getDatabase();
+
+    if (role === 'ORG_ADMIN' && !isOwnerRole(req)) {
+      res.status(403).json({
+        error: 'Forbidden',
+        message: 'Only an Organization Owner or Super Admin can approve a user with the Admin role.'
+      });
+      return;
+    }
+
+    const joinReq = await db.findOrgJoinRequestById(requestId);
+    if (!joinReq || joinReq.organizationId !== req.organizationId) {
+      res.status(404).json({ error: 'Not Found', message: 'Access request not found for this organization' });
+      return;
+    }
+
+    if (joinReq.status !== 'PENDING') {
+      res.status(409).json({
+        error: 'Conflict',
+        message: `This access request has already been ${joinReq.status.toLowerCase()}.`
+      });
+      return;
+    }
+
+    const org = await db.getOrganizationById(req.organizationId!);
+    let profile = await db.findProfileByPhone(joinReq.phone);
+
+    if (profile) {
+      // Enforce 1-phone-1-org strictly
+      const existingMems = await db.getUserMemberships(profile.id);
+      const otherOrgMem = existingMems.find(m => m.isActive && m.organizationId !== req.organizationId);
+      if (otherOrgMem) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This phone number already belongs to another organization.'
+        });
+        return;
+      }
+      const alreadyHere = existingMems.find(m => m.organizationId === req.organizationId && m.isActive);
+      if (alreadyHere) {
+        const approved = await db.approveOrgJoinRequest(requestId, {
+          userId: profile.id,
+          assignedRole: alreadyHere.role,
+          reviewedBy: req.user!.id
+        });
+        res.json({ success: true, request: approved, membership: alreadyHere });
+        return;
+      }
+    } else {
+      const phoneDigits = joinReq.phone.replace(/\D/g, '');
+      const cleanEmail = joinReq.email
+        ? joinReq.email.toLowerCase().trim()
+        : `wa_${phoneDigits}@${org?.slug || 'teletrack'}.local`;
+
+      // Guard against duplicate email across users
+      const existingEmail = await db.findProfileByEmail(cleanEmail);
+      if (existingEmail) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'The email associated with this request already belongs to another user.'
+        });
+        return;
+      }
+
+      const tempPw = generateTempPassword(16);
+      const passwordHash = await bcrypt.hash(tempPw, 10);
+      let supabaseUserId: string | undefined;
+
+      if (isSupabaseAuthEnabled() && !cleanEmail.endsWith('.local')) {
+        const supaCreate = await createSupabaseAuthUser({
+          email: cleanEmail,
+          password: tempPw,
+          fullName: joinReq.fullName,
+          phone: joinReq.phone,
+          metadata: { role, organization_id: req.organizationId, org_code: org?.orgCode }
+        });
+        if (supaCreate.ok && supaCreate.userId) {
+          supabaseUserId = supaCreate.userId;
+        }
+      }
+
+      profile = await db.createProfile({
+        email: cleanEmail,
+        username: `wa_${phoneDigits.slice(-10)}`,
+        fullName: joinReq.fullName,
+        phone: joinReq.phone,
+        phoneVerified: true,
+        mfaEnabled: true,
+        supabaseUserId,
+        passwordHash
+      });
+    }
+
+    const assignedRole: UserRole = (role as UserRole) || 'EXECUTIVE';
+    const membership = await db.createMembership({
+      organizationId: req.organizationId!,
+      userId: profile.id,
+      role: assignedRole,
+      teamId,
+      employeeCode: employeeCode || `WA-${joinReq.phone.replace(/\D/g, '').slice(-4)}`
+    });
+
+    const approved = await db.approveOrgJoinRequest(requestId, {
+      userId: profile.id,
+      assignedRole,
+      reviewedBy: req.user!.id
+    });
+
+    await db.createAuditLog({
+      organizationId: req.organizationId!,
+      actorId: req.user!.id,
+      action: 'ORG_JOIN_REQUEST_APPROVED',
+      resourceType: 'org_join_requests',
+      resourceId: requestId,
+      ipAddress: req.ip,
+      details: { userId: profile.id, assignedRole, fullName: joinReq.fullName }
+    });
+
+    res.json({
+      success: true,
+      request: approved,
+      membership: {
+        ...membership,
+        user: stripPasswordHash(profile)
+      }
+    });
+  })
+);
+
+/**
+ * POST /api/v1/employees/join-requests/:requestId/reject
+ */
+employeeRouter.post(
+  '/join-requests/:requestId/reject',
+  requireUserAuth,
+  requireOrgMember,
+  requireRole(['ORG_OWNER', 'ORG_ADMIN']),
+  validateBody(rejectJoinRequestSchema),
+  asyncHandler(async (req: Request, res: Response): Promise<void> => {
+    const { requestId } = req.params;
+    const { reason } = req.body;
+    const db = getDatabase();
+
+    const joinReq = await db.findOrgJoinRequestById(requestId);
+    if (!joinReq || joinReq.organizationId !== req.organizationId) {
+      res.status(404).json({ error: 'Not Found', message: 'Access request not found for this organization' });
+      return;
+    }
+
+    const rejected = await db.rejectOrgJoinRequest(requestId, {
+      reviewedBy: req.user!.id,
+      reason: reason?.trim() || undefined
+    });
+    if (!rejected) {
+      res.status(409).json({ error: 'Conflict', message: 'Access request is no longer pending' });
+      return;
+    }
+
+    await db.createAuditLog({
+      organizationId: req.organizationId!,
+      actorId: req.user!.id,
+      action: 'ORG_JOIN_REQUEST_REJECTED',
+      resourceType: 'org_join_requests',
+      resourceId: requestId,
+      ipAddress: req.ip,
+      details: { reason }
+    });
+
+    res.json({ success: true, request: rejected });
+  })
+);
+
 employeeRouter.post(
   '/invitations',
   requireUserAuth,
@@ -112,6 +323,15 @@ employeeRouter.post(
         res.status(400).json({
           error: 'Bad Request',
           message: 'Phone number must be a valid E.164 mobile number (e.g. +919876543210)'
+        });
+        return;
+      }
+      // Enforce 1-phone-1-org: reject if phone already belongs to another user
+      const phoneOwner = await db.findProfileByPhone(parsed);
+      if (phoneOwner && phoneOwner.email.toLowerCase() !== (email || '').toLowerCase().trim()) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This phone number is already registered with another user/organization. One phone number can belong to only one organization.'
         });
         return;
       }
@@ -171,6 +391,17 @@ employeeRouter.post(
     const existingMembership = await db.getMembership(req.organizationId!, profile.id);
     if (existingMembership) {
       res.status(409).json({ error: 'Conflict', message: 'User is already an employee in this organization' });
+      return;
+    }
+
+    // Enforce single-org membership: a user/phone can belong to only one organization
+    const userMemberships = await db.getUserMemberships(profile.id);
+    const belongsToOtherOrg = userMemberships.some(m => m.isActive && m.organizationId !== req.organizationId);
+    if (belongsToOtherOrg) {
+      res.status(409).json({
+        error: 'Conflict',
+        message: 'This user already belongs to another organization. One user/phone can be part of only one organization.'
+      });
       return;
     }
 
@@ -252,6 +483,18 @@ employeeRouter.patch(
       return;
     }
 
+    // Enforce 1-admin-1-org: cannot promote a user to ORG_OWNER if they already own another org
+    if (role === 'ORG_OWNER') {
+      const alreadyOwned = await db.findOwnedOrganizationByUserId(targetMember.userId);
+      if (alreadyOwned && alreadyOwned.id !== req.organizationId) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This user already owns another organization. One admin can own only one organization.'
+        });
+        return;
+      }
+    }
+
     let normalizedPhone: string | undefined;
     if (phone !== undefined && String(phone).trim() !== '') {
       const parsed = normalizeE164Phone(phone);
@@ -259,6 +502,14 @@ employeeRouter.patch(
         res.status(400).json({
           error: 'Bad Request',
           message: 'Phone number must be a valid E.164 mobile number (e.g. +919876543210)'
+        });
+        return;
+      }
+      const phoneOwner = await db.findProfileByPhone(parsed);
+      if (phoneOwner && phoneOwner.id !== targetMember.userId) {
+        res.status(409).json({
+          error: 'Conflict',
+          message: 'This phone number is already registered with another user/organization. One phone number can belong to only one organization.'
         });
         return;
       }

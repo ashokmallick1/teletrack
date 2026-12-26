@@ -45,6 +45,7 @@ import {
   IngestLocationPingsRequest,
   CreateClientVisitRequest,
   OrgAuthorization,
+  OrgJoinRequest,
   AuthCapabilities,
   AuthLoginResponse,
   OtpChannel
@@ -186,6 +187,25 @@ export class TeleTrackApiClient {
     });
   }
 
+  async submitWhatsAppOrg(data: {
+    onboardingToken: string;
+    orgCode: string;
+    fullName?: string;
+    email?: string;
+  }): Promise<AuthLoginResponse> {
+    return this.request('/api/v1/auth/whatsapp/submit-org', {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  }
+
+  async checkWhatsAppApproval(onboardingToken: string): Promise<AuthLoginResponse> {
+    return this.request('/api/v1/auth/whatsapp/check-approval', {
+      method: 'POST',
+      body: JSON.stringify({ onboardingToken })
+    });
+  }
+
   async sendEmailLoginOtp(email: string, orgCode?: string): Promise<AuthLoginResponse> {
     return this.request('/api/v1/auth/email/send-otp', {
       method: 'POST',
@@ -241,6 +261,30 @@ export class TeleTrackApiClient {
   // Employees & Teams
   async getEmployees(): Promise<OrganizationMembership[]> {
     return this.request('/api/v1/employees');
+  }
+
+  async getOrgJoinRequests(): Promise<OrgJoinRequest[]> {
+    return this.request('/api/v1/employees/join-requests');
+  }
+
+  async approveOrgJoinRequest(
+    requestId: string,
+    data: { role: UserRole; teamId?: string; employeeCode?: string }
+  ): Promise<{ success: boolean; request: OrgJoinRequest; membership: OrganizationMembership }> {
+    return this.request(`/api/v1/employees/join-requests/${requestId}/approve`, {
+      method: 'POST',
+      body: JSON.stringify(data)
+    });
+  }
+
+  async rejectOrgJoinRequest(
+    requestId: string,
+    reason?: string
+  ): Promise<{ success: boolean; request: OrgJoinRequest }> {
+    return this.request(`/api/v1/employees/join-requests/${requestId}/reject`, {
+      method: 'POST',
+      body: JSON.stringify({ ...(reason ? { reason } : {}) })
+    });
   }
 
   async inviteEmployee(data: CreateEmployeeRequest): Promise<OrganizationMembership & { credentials?: EmployeeCredentials }> {
