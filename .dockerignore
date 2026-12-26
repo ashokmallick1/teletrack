@@ -16,6 +16,10 @@ apps/android/app/build
 apps/android/local.properties
 *.tar.gz
 *.zip
+!apps/web/public/*.zip
+!apps/web/public/*.tar.gz
+!apps/web/public/*.exe
+!apps/web/public/*.apk
 *.log
 *.pem
 *.key
